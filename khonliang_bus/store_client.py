@@ -7,10 +7,13 @@ import json
 import math
 import time
 from collections.abc import Sequence
-from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
+from dataclasses import dataclass
+from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast, overload
 from uuid import uuid4
 
 import httpx
+
+from khonliang_bus.docindex import HeadingPath, HeadingSegment, QuoteAnchor, QuoteAnchorWire
 
 
 class StoreError(Exception):
@@ -43,8 +46,21 @@ class StoreHeld(StoreError):
     code = "held"
 
 
+class StoreAmbiguous(StoreError):
+    code = "ambiguous"
+
+
+class StoreStaleAnchor(StoreError):
+    code = "stale_anchor"
+
+
+class StoreBudget(StoreError):
+    code = "budget"
+
+
 _ERRORS = {cls.code: cls for cls in (
     StoreUnavailable, StoreNotFound, StoreConflict, StoreCapacity, StoreInvalid, StoreHeld,
+    StoreAmbiguous, StoreStaleAnchor, StoreBudget,
 )}
 
 
@@ -76,6 +92,21 @@ class ArtifactMetadata(ArtifactId):
     ttl: str | None
 
 
+class DocumentSpec(TypedDict):
+    project: str
+    owner: str
+    title: str
+    media_type: Literal["text/markdown", "text/plain"]
+    source_locator: NotRequired[str]
+    legacy_id: NotRequired[str]
+    legacy_id_kind: NotRequired[str]
+
+
+class DocumentArtifact(ArtifactMetadata):
+    document_id: str
+    version_id: str
+
+
 class ArtifactList(TypedDict):
     artifacts: list[ArtifactMetadata]
 
@@ -91,6 +122,67 @@ class ArtifactView(TypedDict):
 class ArtifactGrep(ArtifactView):
     matches: int
     returned_matches: int
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentHandle:
+    document_id: str
+    version_id: str
+    ordinal: int
+    heading_path: HeadingPath
+    body_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class OutlineEntry(DocumentHandle):
+    parent_ordinal: int | None
+    level: int
+    heading: str
+    subtree_hash: str
+    body_bytes: int
+    subtree_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentOutline:
+    document_id: str
+    version_id: str
+    tree_hash: str
+    sections: tuple[OutlineEntry, ...]
+    cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class SectionText:
+    handle: DocumentHandle
+    body: str
+    start_byte: int
+    end_byte: int
+    cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedQuote:
+    handle: DocumentHandle
+    exact: str
+    start_byte: int
+    end_byte: int
+    context_before: str | None = None
+    context_after: str | None = None
+    source_locator: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedSearchHit:
+    handle: DocumentHandle
+    snippet: str | None = None
+    title: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedGrep:
+    hits: tuple[IndexedSearchHit, ...]
+    truncated: bool
 
 
 class ArtifactImportRow(ArtifactId):
@@ -203,6 +295,19 @@ def _present(**optional: Any) -> dict[str, Any]:
     return {key: value for key, value in optional.items() if value is not None}
 
 
+def _handle_fields(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "document_id": row["document_id"],
+        "version_id": row["version_id"],
+        "ordinal": row["ordinal"],
+        "heading_path": tuple(
+            HeadingSegment(segment["label"], segment["level"], segment["ordinal"])
+            for segment in row["heading_path"]
+        ),
+        "body_hash": row["body_hash"],
+    }
+
+
 class StoreClient:
     """Use BaseAgent.request (or a compatible async requester) for Store skills.
 
@@ -236,26 +341,48 @@ class StoreClient:
             raise StoreUnavailable(f"{operation}: malformed Store result")
         if "error" in result:
             _raise_error(result["error"], bus_error=False)
-        if any(key not in result for key in keys) or (
-            "id" in keys and (not isinstance(result["id"], str) or not result["id"])
+        if any(key not in result for key in keys) or any(
+            not isinstance(result[key], str) or not result[key]
+            for key in ("id", "document_id", "version_id") if key in keys
         ):
             raise StoreUnavailable(f"{operation}: incomplete Store result")
         return result
+
+    @overload
+    async def artifact_create(
+        self, *, kind: str, title: str, content: str, producer: str = "",
+        session_id: str = "", trace_id: str = "", content_type: str = "text/plain",
+        metadata: dict[str, Any] | None = None, source_artifacts: Sequence[str] = (),
+        id: str | None = None, ttl: str | None = None, idempotency_key: str | None = None,
+        hold: ArtifactHoldSpec | None = None, document: DocumentSpec,
+    ) -> DocumentArtifact: ...
+
+    @overload
+    async def artifact_create(
+        self, *, kind: str, title: str, content: str, producer: str = "",
+        session_id: str = "", trace_id: str = "", content_type: str = "text/plain",
+        metadata: dict[str, Any] | None = None, source_artifacts: Sequence[str] = (),
+        id: str | None = None, ttl: str | None = None, idempotency_key: str | None = None,
+        hold: ArtifactHoldSpec | None = None, document: None = None,
+    ) -> ArtifactMetadata: ...
 
     async def artifact_create(
         self, *, kind: str, title: str, content: str, producer: str = "",
         session_id: str = "", trace_id: str = "", content_type: str = "text/plain",
         metadata: dict[str, Any] | None = None, source_artifacts: Sequence[str] = (),
         id: str | None = None, ttl: str | None = None, idempotency_key: str | None = None,
-        hold: ArtifactHoldSpec | None = None,
-    ) -> ArtifactMetadata:
-        return cast(ArtifactMetadata, await self._call("artifact_create", {
+        hold: ArtifactHoldSpec | None = None, document: DocumentSpec | None = None,
+    ) -> ArtifactMetadata | DocumentArtifact:
+        keys = ("id", "sha256", "size_bytes")
+        if document is not None:
+            keys += ("document_id", "version_id")
+        return cast(ArtifactMetadata | DocumentArtifact, await self._call("artifact_create", {
             "kind": kind, "title": title, "content": content, "producer": producer,
             "session_id": session_id, "trace_id": trace_id, "content_type": content_type,
             "idempotency_key": uuid4().hex if idempotency_key is None else idempotency_key,
             "source_artifacts": list(source_artifacts),
-            **_present(id=id, metadata=metadata, ttl=ttl, hold=hold),
-        }, "id", "sha256", "size_bytes"))
+            **_present(id=id, metadata=metadata, ttl=ttl, hold=hold, document=document),
+        }, *keys))
 
     async def artifact_get(self, id: str, *, offset: int = 0, max_chars: int = 4000) -> ArtifactView:
         return cast(ArtifactView, await self._call("artifact_get", {
@@ -272,21 +399,140 @@ class StoreClient:
             "id": id, "lines": lines, "max_chars": max_chars,
         }, "artifact", "text", "truncated"))
 
+    @overload
     async def artifact_excerpt(
         self, id: str, *, start_line: int, end_line: int, max_chars: int = 4000,
-    ) -> ArtifactView:
-        return cast(ArtifactView, await self._call("artifact_excerpt", {
-            "id": id, "start_line": start_line, "end_line": end_line, "max_chars": max_chars,
-        }, "artifact", "text", "truncated"))
+        mode: Literal["raw"] = "raw",
+    ) -> ArtifactView: ...
 
+    @overload
+    async def artifact_excerpt(
+        self, *, mode: Literal["outline"], budget_chars: int, document_id: str | None = None,
+        version_id: str | None = None, project: str | None = None, cursor: str | None = None,
+    ) -> DocumentOutline: ...
+
+    @overload
+    async def artifact_excerpt(
+        self, *, mode: Literal["section"], budget_chars: int, document_id: str | None = None,
+        version_id: str | None = None, project: str | None = None, path: HeadingPath | None = None,
+        body_hash: str | None = None, cursor: str | None = None,
+    ) -> SectionText: ...
+
+    @overload
+    async def artifact_excerpt(
+        self, *, mode: Literal["cite"], budget_chars: int, version_id: str,
+        anchor: QuoteAnchor | QuoteAnchorWire, project: str | None = None,
+        path: HeadingPath | None = None, body_hash: str | None = None,
+    ) -> VerifiedQuote: ...
+
+    async def artifact_excerpt(
+        self, id: str | None = None, *, start_line: int | None = None, end_line: int | None = None,
+        max_chars: int = 4000, mode: Literal["raw", "outline", "section", "cite"] = "raw",
+        budget_chars: int | None = None, document_id: str | None = None,
+        version_id: str | None = None, project: str | None = None, path: HeadingPath | None = None,
+        body_hash: str | None = None, cursor: str | None = None,
+        anchor: QuoteAnchor | QuoteAnchorWire | None = None,
+    ) -> ArtifactView | DocumentOutline | SectionText | VerifiedQuote:
+        if mode == "raw":
+            if id is None or start_line is None or end_line is None:
+                raise StoreInvalid("raw excerpt requires id, start_line and end_line")
+            return cast(ArtifactView, await self._call("artifact_excerpt", {
+                "id": id, "start_line": start_line, "end_line": end_line, "max_chars": max_chars,
+            }, "artifact", "text", "truncated"))
+
+        if mode not in ("outline", "section", "cite") or budget_chars is None:
+            raise StoreInvalid("indexed excerpt requires outline, section or cite mode and budget_chars")
+        if mode == "cite" and (not version_id or anchor is None):
+            raise StoreInvalid("cite requires a pinned version_id and anchor")
+        args = {
+            "mode": mode, "budget_chars": budget_chars,
+            **_present(
+                document_id=document_id, version_id=version_id, project=project,
+                path=None if path is None else [
+                    {"label": part.label, "level": part.level, "ordinal": part.ordinal}
+                    for part in path
+                ],
+                body_hash=body_hash, cursor=cursor,
+                anchor=anchor.to_wire() if isinstance(anchor, QuoteAnchor) else anchor,
+            ),
+        }
+        try:
+            if mode == "outline":
+                result = await self._call(
+                    "artifact_excerpt", args, "document_id", "version_id", "tree_hash", "sections", "cursor",
+                )
+                return DocumentOutline(
+                    result["document_id"], result["version_id"], result["tree_hash"],
+                    tuple(
+                        OutlineEntry(
+                            **_handle_fields(row), parent_ordinal=row["parent_ordinal"],
+                            level=row["level"], heading=row["heading"], subtree_hash=row["subtree_hash"],
+                            body_bytes=row["body_bytes"], subtree_bytes=row["subtree_bytes"],
+                        )
+                        for row in result["sections"]
+                    ),
+                    result["cursor"],
+                )
+            if mode == "section":
+                result = await self._call(
+                    "artifact_excerpt", args, "handle", "body", "start_byte", "end_byte", "cursor",
+                )
+                return SectionText(
+                    DocumentHandle(**_handle_fields(result["handle"])),
+                    result["body"], result["start_byte"], result["end_byte"], result["cursor"],
+                )
+            result = await self._call("artifact_excerpt", args, "handle", "exact", "start_byte", "end_byte")
+            return VerifiedQuote(
+                DocumentHandle(**_handle_fields(result["handle"])),
+                result["exact"], result["start_byte"], result["end_byte"],
+                result.get("context_before"), result.get("context_after"), result.get("source_locator"),
+            )
+        except (KeyError, TypeError) as exc:
+            raise StoreUnavailable(f"artifact_excerpt: malformed {mode} result") from exc
+
+    @overload
     async def artifact_grep(
         self, id: str, *, pattern: str, context_lines: int = 10, max_matches: int = 10,
-        max_chars: int = 4000,
-    ) -> ArtifactGrep:
-        return cast(ArtifactGrep, await self._call("artifact_grep", {
-            "id": id, "pattern": pattern, "context_lines": context_lines,
-            "max_matches": max_matches, "max_chars": max_chars,
-        }, "artifact", "text", "truncated", "matches", "returned_matches"))
+        max_chars: int = 4000, mode: Literal["raw"] = "raw",
+    ) -> ArtifactGrep: ...
+
+    @overload
+    async def artifact_grep(
+        self, *, mode: Literal["indexed"], query: str, budget_chars: int, project: str | None = None,
+        document_id: str | None = None, limit: int = 10,
+    ) -> IndexedGrep: ...
+
+    async def artifact_grep(
+        self, id: str | None = None, *, pattern: str | None = None, context_lines: int = 10,
+        max_matches: int = 10, max_chars: int = 4000, mode: Literal["raw", "indexed"] = "raw",
+        query: str | None = None, budget_chars: int | None = None, project: str | None = None,
+        document_id: str | None = None, limit: int = 10,
+    ) -> ArtifactGrep | IndexedGrep:
+        if mode == "raw":
+            if id is None or pattern is None:
+                raise StoreInvalid("raw grep requires id and pattern")
+            return cast(ArtifactGrep, await self._call("artifact_grep", {
+                "id": id, "pattern": pattern, "context_lines": context_lines,
+                "max_matches": max_matches, "max_chars": max_chars,
+            }, "artifact", "text", "truncated", "matches", "returned_matches"))
+        if mode != "indexed" or query is None or budget_chars is None:
+            raise StoreInvalid("indexed grep requires query and budget_chars")
+        result = await self._call("artifact_grep", {
+            "mode": mode, "query": query, "budget_chars": budget_chars, "limit": limit,
+            **_present(project=project, document_id=document_id),
+        }, "hits", "truncated")
+        try:
+            return IndexedGrep(
+                tuple(
+                    IndexedSearchHit(
+                        DocumentHandle(**_handle_fields(hit["handle"])), hit.get("snippet"), hit.get("title"),
+                    )
+                    for hit in result["hits"]
+                ),
+                result["truncated"],
+            )
+        except (KeyError, TypeError) as exc:
+            raise StoreUnavailable("artifact_grep: malformed indexed result") from exc
 
     async def artifact_metadata(self, id: str) -> ArtifactMetadata:
         return cast(ArtifactMetadata, await self._call("artifact_metadata", {"id": id},

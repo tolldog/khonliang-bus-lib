@@ -11,13 +11,26 @@ import pytest
 from khonliang_bus import (
     ArtifactHoldSpec,
     BaseAgent,
+    DocumentHandle,
+    DocumentOutline,
+    DocumentSpec,
+    HeadingSegment,
+    IndexedGrep,
+    IndexedSearchHit,
+    OutlineEntry,
+    QuoteAnchor,
+    SectionText,
+    StoreAmbiguous,
+    StoreBudget,
     StoreCapacity,
     StoreClient,
     StoreConflict,
     StoreHeld,
     StoreInvalid,
     StoreNotFound,
+    StoreStaleAnchor,
     StoreUnavailable,
+    VerifiedQuote,
 )
 
 
@@ -30,6 +43,137 @@ META = {
 }
 VIEW = {"artifact": META, "text": "text", "truncated": False}
 HOLDS = {"id": ID, "holds": [{"holder": "review", "reason": "citation", "created_at": 123.0}]}
+DOC = "doc_9f5824ff9bb24620957dbcac"
+VER = "ver_6b49765dfc1527a939800302"
+BODY_HASH = hashlib.sha256("café".encode()).hexdigest()
+PATH_WIRE = [{"label": "Scope / café", "level": 2, "ordinal": 2}]
+PATH = (HeadingSegment("Scope / café", 2, 2),)
+HANDLE_WIRE = {
+    "document_id": DOC, "version_id": VER, "ordinal": 3,
+    "heading_path": PATH_WIRE, "body_hash": BODY_HASH,
+}
+HANDLE = DocumentHandle(DOC, VER, 3, PATH, BODY_HASH)
+ANCHOR = QuoteAnchor("café", "the ", ".", (4, 9))
+
+
+@pytest.mark.asyncio
+async def test_create_indexes_document_without_changing_raw_content():
+    document: DocumentSpec = {
+        "project": "research", "owner": "papers", "title": "Source",
+        "media_type": "text/markdown", "source_locator": "papers/source.md",
+        "legacy_id": "old-source", "legacy_id_kind": "paper",
+    }
+    result = {**META, "document_id": DOC, "version_id": VER}
+    request = AsyncMock(side_effect=[{"result": result}, META])
+    client = StoreClient(SimpleNamespace(request=request))
+    raw = "# Heading\r\ncafé\r\n"
+    args = {
+        "kind": "paper", "title": "Source", "content": raw, "content_type": "text/markdown",
+        "idempotency_key": "source-v1", "document": document,
+    }
+    assert await client.artifact_create(
+        kind="paper", title="Source", content=raw, content_type="text/markdown",
+        idempotency_key="source-v1", document=document,
+    ) == result
+    request.assert_awaited_once_with(
+        agent_id="store-primary", operation="artifact_create", timeout=30.0, response_mode="raw",
+        args={**args, "producer": "", "session_id": "", "trace_id": "", "source_artifacts": []},
+    )
+    with pytest.raises(StoreUnavailable, match="incomplete Store result"):
+        await client.artifact_create(kind="paper", title="Source", content=raw, document=document)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation,args,expected_args,wire_result,expected_result",
+    [
+        (
+            "artifact_excerpt",
+            {"mode": "outline", "document_id": DOC, "project": "research", "budget_chars": 1000},
+            {"mode": "outline", "document_id": DOC, "project": "research", "budget_chars": 1000},
+            {
+                "document_id": DOC, "version_id": VER, "tree_hash": "tree", "cursor": "page2",
+                "sections": [{
+                    **HANDLE_WIRE, "parent_ordinal": None, "level": 2, "heading": "Scope / café",
+                    "subtree_hash": "subtree", "body_bytes": 5, "subtree_bytes": 11,
+                }],
+            },
+            DocumentOutline(
+                DOC, VER, "tree",
+                (OutlineEntry(DOC, VER, 3, PATH, BODY_HASH, None, 2, "Scope / café", "subtree", 5, 11),),
+                "page2",
+            ),
+        ),
+        (
+            "artifact_excerpt",
+            {"mode": "section", "version_id": VER, "path": PATH, "cursor": "page2", "budget_chars": 500},
+            {"mode": "section", "version_id": VER, "path": PATH_WIRE, "cursor": "page2", "budget_chars": 500},
+            {"handle": HANDLE_WIRE, "body": "café", "start_byte": 0, "end_byte": 5, "cursor": None},
+            SectionText(HANDLE, "café", 0, 5, None),
+        ),
+        (
+            "artifact_excerpt",
+            {"mode": "cite", "version_id": VER, "body_hash": BODY_HASH, "anchor": ANCHOR, "budget_chars": 700},
+            {
+                "mode": "cite", "version_id": VER, "body_hash": BODY_HASH, "budget_chars": 700,
+                "anchor": {"version": 1, "exact": "café", "prefix": "the ", "suffix": ".", "offset_hint": [4, 9]},
+            },
+            {
+                "handle": HANDLE_WIRE, "exact": "café", "start_byte": 4, "end_byte": 9,
+                "context_before": "the ", "source_locator": "papers/source.md",
+            },
+            VerifiedQuote(HANDLE, "café", 4, 9, context_before="the ", source_locator="papers/source.md"),
+        ),
+        (
+            "artifact_grep",
+            {"mode": "indexed", "query": "café", "project": "research", "document_id": DOC,
+             "limit": 2, "budget_chars": 900},
+            {"mode": "indexed", "query": "café", "project": "research", "document_id": DOC,
+             "limit": 2, "budget_chars": 900},
+            {"hits": [{"handle": HANDLE_WIRE, "snippet": "<b>café</b>", "title": "Source"}], "truncated": True},
+            IndexedGrep((IndexedSearchHit(HANDLE, "<b>café</b>", "Source"),), True),
+        ),
+    ],
+)
+async def test_indexed_requests_preserve_wire_shapes(operation, args, expected_args, wire_result, expected_result):
+    request = AsyncMock(return_value={"result": wire_result})
+    client = StoreClient(SimpleNamespace(request=request))
+    assert await getattr(client, operation)(**args) == expected_result
+    request.assert_awaited_once_with(
+        agent_id="store-primary", operation=operation, args=expected_args, timeout=30.0, response_mode="raw",
+    )
+
+
+@pytest.mark.asyncio
+async def test_section_rejects_malformed_handle_result():
+    response = {"handle": {"document_id": DOC}, "body": "café", "start_byte": 0, "end_byte": 5, "cursor": None}
+    client = StoreClient(SimpleNamespace(request=AsyncMock(return_value={"result": response})))
+    with pytest.raises(StoreUnavailable, match="malformed section result"):
+        await client.artifact_excerpt(mode="section", version_id=VER, path=PATH, budget_chars=500)
+
+
+@pytest.mark.asyncio
+async def test_cite_requires_pinned_version_before_dispatch():
+    request = AsyncMock()
+    client = StoreClient(SimpleNamespace(request=request))
+    with pytest.raises(StoreInvalid, match="pinned version_id"):
+        await client.artifact_excerpt(mode="cite", version_id="", anchor=ANCHOR, path=PATH, budget_chars=500)
+    request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,exc_type",
+    [("ambiguous", StoreAmbiguous), ("stale_anchor", StoreStaleAnchor), ("budget", StoreBudget)],
+)
+async def test_indexed_reads_map_typed_errors(code, exc_type):
+    response = {"result": {"error": {"code": code, "message": "citation failure"}}}
+    client = StoreClient(SimpleNamespace(request=AsyncMock(return_value=response)))
+    with pytest.raises(exc_type, match="^citation failure$") as failure:
+        await client.artifact_excerpt(
+            mode="cite", version_id=VER, path=PATH, anchor=ANCHOR.to_wire(), budget_chars=500,
+        )
+    assert failure.value.code == code
 
 
 @pytest.mark.asyncio

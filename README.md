@@ -83,6 +83,18 @@ Bounded reads can set `truncated`; do not treat those as complete content.
 Pass `hold={"holder": "...", "reason": "..."}` to `artifact_create` or
 `artifact_commit` to register a hold atomically with the write.
 
+To index Markdown or plain text at creation, pass a `document` with `project`,
+`owner`, `title`, and `media_type` (`text/markdown` or `text/plain`). The result
+includes `document_id` and `version_id` alongside the raw artifact metadata.
+Use `artifact_grep(mode="indexed", query=..., project=..., budget_chars=...)`
+for ranked section handles and snippets. Use `artifact_excerpt` with
+`mode="outline"` to browse headings, `mode="section"` to read a section by
+`path` or `body_hash`, and `mode="cite"` with a pinned `version_id`, section
+selector, and `QuoteAnchor` to verify exact text. If an outline or section
+returns a cursor, continue against the returned version. Citation failures and
+insufficient budgets are exposed as `StoreAmbiguous`, `StoreStaleAnchor`, and
+`StoreBudget`; search snippets are not verified quotes.
+
 The client does not automatically retry, and an unavailable response does not
 prove a write failed. Create and reserve send operation idempotency keys, not
 client-minted artifact IDs. If the caller needs to reconcile an ambiguous write,

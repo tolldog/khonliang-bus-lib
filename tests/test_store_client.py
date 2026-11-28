@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from khonliang_bus import (
+    ArtifactHoldSpec,
     BaseAgent,
     StoreCapacity,
     StoreClient,
@@ -91,6 +92,25 @@ async def test_create_and_reserve_use_keys_not_client_minted_ids():
     assert create_args["idempotency_key"] != reserve_args["idempotency_key"]
     assert reserve_args["ttl"] == 5
     assert legacy_args["id"] == ID and legacy_args["idempotency_key"] == "resume-key"
+    assert "hold" not in create_args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skill", ["artifact_create", "artifact_commit"])
+async def test_write_submits_hold_atomically(skill):
+    hold: ArtifactHoldSpec = {"holder": "review:123", "reason": "citation"}
+    result = META if skill == "artifact_create" else {"id": ID, "sha256": META["sha256"], "size": 4}
+    request = AsyncMock(return_value={"result": result})
+    client = StoreClient(SimpleNamespace(request=request))
+
+    if skill == "artifact_create":
+        assert await client.artifact_create(kind="note", title="Title", content="text", hold=hold) == result
+    else:
+        assert await client.artifact_commit(ID, content="text", hold=hold) == result
+
+    assert request.await_count == 1
+    assert request.await_args.kwargs["operation"] == skill
+    assert request.await_args.kwargs["args"]["hold"] == hold
 
 
 @pytest.mark.asyncio

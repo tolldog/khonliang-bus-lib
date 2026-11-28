@@ -125,9 +125,12 @@ class ArtifactCommit(ArtifactId):
     size: int
 
 
-class ArtifactHold(TypedDict):
+class ArtifactHoldSpec(TypedDict):
     holder: str
     reason: str
+
+
+class ArtifactHold(ArtifactHoldSpec):
     created_at: float
 
 
@@ -244,12 +247,14 @@ class StoreClient:
         session_id: str = "", trace_id: str = "", content_type: str = "text/plain",
         metadata: dict[str, Any] | None = None, source_artifacts: Sequence[str] = (),
         id: str | None = None, ttl: str | None = None, idempotency_key: str | None = None,
+        hold: ArtifactHoldSpec | None = None,
     ) -> ArtifactMetadata:
         return cast(ArtifactMetadata, await self._call("artifact_create", {
             "kind": kind, "title": title, "content": content, "producer": producer,
             "session_id": session_id, "trace_id": trace_id, "content_type": content_type,
             "idempotency_key": uuid4().hex if idempotency_key is None else idempotency_key,
-            "source_artifacts": list(source_artifacts), **_present(id=id, metadata=metadata, ttl=ttl),
+            "source_artifacts": list(source_artifacts),
+            **_present(id=id, metadata=metadata, ttl=ttl, hold=hold),
         }, "id", "sha256", "size_bytes"))
 
     async def artifact_get(self, id: str, *, offset: int = 0, max_chars: int = 4000) -> ArtifactView:
@@ -325,10 +330,10 @@ class StoreClient:
 
     async def artifact_commit(
         self, id: str, *, content: str, title: str | None = None,
-        metadata: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None, hold: ArtifactHoldSpec | None = None,
     ) -> ArtifactCommit:
         return cast(ArtifactCommit, await self._call("artifact_commit", {
-            "id": id, "content": content, **_present(title=title, metadata=metadata),
+            "id": id, "content": content, **_present(title=title, metadata=metadata, hold=hold),
         }, "id", "sha256", "size"))
 
     async def artifact_hold(self, id: str, *, holder: str, reason: str) -> ArtifactHolds:

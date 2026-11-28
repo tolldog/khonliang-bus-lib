@@ -80,6 +80,9 @@ Exceptions are `StoreNotFound`, `StoreConflict`, `StoreCapacity`, `StoreInvalid`
 `StoreHeld`, or `StoreUnavailable` (including transport failures and timeouts).
 Bounded reads can set `truncated`; do not treat those as complete content.
 
+Pass `hold={"holder": "...", "reason": "..."}` to `artifact_create` or
+`artifact_commit` to register a hold atomically with the write.
+
 The client does not automatically retry, and an unavailable response does not
 prove a write failed. Create and reserve send operation idempotency keys, not
 client-minted artifact IDs. If the caller needs to reconcile an ambiguous write,

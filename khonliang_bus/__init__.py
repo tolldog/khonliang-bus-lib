@@ -62,6 +62,7 @@ from khonliang_bus.docindex import (
     verify_quote_anchor,
 )
 from khonliang_bus.store_client import (
+    ArtifactHoldSpec,
     ArtifactImportRow,
     StoreCapacity,
     StoreClient,
@@ -131,6 +132,7 @@ __all__ = [
     "add_version_flag",
     "handler",
     "resolve_version",
+    "ArtifactHoldSpec",
     "ArtifactImportRow",
     "ByteSpan",
     "HeadingPath",

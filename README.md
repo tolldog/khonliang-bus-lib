@@ -16,11 +16,13 @@ or test agent behavior without booting the full bus service.
 - `BusClient` for low-level bus HTTP/WebSocket operations.
 - `BusConnector` for registration, request handling, and heartbeat plumbing.
 - `AgentTestHarness` for unit-testing agents without a running bus.
+- `StoreClient` for typed calls to `store-primary` artifact skills.
+- `khonliang_bus.docindex` for pure document-index codecs.
 
 ## What Does Not Belong Here
 
-- Bus server routes, database schema, sessions, artifacts, or flow execution.
-  Those live in `khonliang-bus`.
+- Bus server routes, database schema, sessions, or flow execution live in
+  `khonliang-bus`. Artifact storage and lifecycle policy live in `khonliang-store`.
 - Domain behavior such as researcher paper ingestion or developer FR lifecycle.
   Those live in their app/agent repos.
 - Bus-side MCP adapter tool generation. The Claude-facing adapter lives in
@@ -54,6 +56,68 @@ class ExampleAgent(BaseAgent):
 
 The bus service starts or discovers the agent, the agent registers its skills,
 and the bus MCP adapter exposes those skills to Claude.
+
+## Store Skills
+
+Wrap an agent's existing async request transport:
+
+```python
+from khonliang_bus import StoreClient, StoreNotFound
+
+store = StoreClient(agent, timeout=15)
+created = await store.artifact_create(
+    kind="note", title="Research note", content="Exact source text",
+    producer=agent.agent_id,
+)
+try:
+    view = await store.artifact_get(created["id"], max_chars=1000)
+except StoreNotFound:
+    view = None
+```
+
+Methods mirror the registered skill names and return typed, unwrapped results.
+Exceptions are `StoreNotFound`, `StoreConflict`, `StoreCapacity`, `StoreInvalid`,
+`StoreHeld`, or `StoreUnavailable` (including transport failures and timeouts).
+Bounded reads can set `truncated`; do not treat those as complete content.
+
+The client does not automatically retry, and an unavailable response does not
+prove a write failed. Create and reserve send operation idempotency keys, not
+client-minted artifact IDs. If the caller needs to reconcile an ambiguous write,
+supply and retain an `idempotency_key` and reuse it with the same arguments.
+Use reserve/commit for async results. The legacy `artifact_create(id=...)`
+argument remains available for preexisting callers; new producers should not
+generate artifact IDs. Maintenance defaults to report-only. Operator import
+requires the configured Store import secret as bytes; the client sends only a
+timestamp, nonce and batch signature alongside the import arguments.
+
+## Document Index Codecs
+
+`normalize_text` returns strict UTF-8 bytes, replacing CRLF and lone CR with LF
+and preserving everything else. `section_hash` returns lowercase SHA-256 hex of
+the normalized body. `extract_markdown_sections` returns the root (empty path)
+then ATX/Setext heading occurrences in order. Heading lines are excluded from
+their bodies; frontmatter stays in the preamble and fenced code remains in the
+body without opening sections. Paths carry exact heading labels, levels and
+one-based same-label sibling ordinals. Body bounds are half-open byte offsets
+into canonical text. This is a source-level heading extractor, not a Markdown
+renderer.
+
+`encode_tree_v1` starts with `tree-v1` plus NUL, then `00` for no body or `01`
+plus the raw 32-byte body digest. Next comes the child count; each ordered child
+has a relative path segment count, followed by each segment's level, ordinal
+and label byte length, then the UTF-8 label. Each path ends with `02` and the
+raw 32-byte child digest. Counts, levels, ordinals and byte lengths are
+unsigned 32-bit big-endian. `tree_hash` hashes the encoded record. Renaming a
+heading changes its parent's record, not its own subtree hash.
+
+`QuoteAnchor.to_wire()` and `.from_wire()` round-trip a v1 selector with
+`exact`, `prefix`, `suffix` and a half-open UTF-8 `offset_hint`. Use
+`make_quote_anchor` to mint one from body-relative byte bounds.
+`verify_quote_anchor` checks the hint and adjacent context;
+`match_quote_anchor` tries that hint before searching the same body, reporting
+`matched`, `missing` or `ambiguous`. These are matching primitives only: the
+caller must bind the anchor to a pinned, authorized section occurrence and
+verify its section hash before calling them.
 
 ## Migration Notes
 

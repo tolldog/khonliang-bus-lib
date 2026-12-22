@@ -23,6 +23,8 @@ import websockets
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+
 
 class BusConnector:
     """Persistent WebSocket connection to the bus.
@@ -33,7 +35,10 @@ class BusConnector:
       register, heartbeat, response, error, publish, gap, deregister
 
     Bus → Agent:
-      registered, request, ping
+      registered, request, ping, pong
+
+    ``max_concurrent_requests`` limits simultaneous handlers. Requests
+    waiting for a slot do not block the receive loop or protocol pings.
     """
 
     def __init__(
@@ -44,10 +49,16 @@ class BusConnector:
         heartbeat_interval: float = 30.0,
         reconnect_delay: float = 2.0,
         max_reconnect_delay: float = 60.0,
+        *,
+        max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
     ):
+        if max_concurrent_requests < 1:
+            raise ValueError("max_concurrent_requests must be at least 1")
         self.bus_url = bus_url.rstrip("/")
         self.agent_id = agent_id
         self._on_request = on_request
+        self._request_slots = asyncio.Semaphore(max_concurrent_requests)
+        self._request_tasks: set[asyncio.Task[None]] = set()
         self._heartbeat_interval = heartbeat_interval
         self._reconnect_delay = reconnect_delay
         self._max_reconnect_delay = max_reconnect_delay
@@ -177,25 +188,29 @@ class BusConnector:
         """
         self._running = True
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        try:
+            await self._receive_loop()
+        finally:
+            if self._running:
+                await self.disconnect()
+
+    async def _receive_loop(self) -> None:
         initial_delay = self._reconnect_delay
         delay = initial_delay
 
         while self._running:
             # If a previous reconnect failed, _ws is None; skip straight to reconnect.
             if self._ws is not None:
-                connection_lost = False
                 try:
                     async for raw in self._ws:
+                        if not self._running:
+                            return
                         msg = json.loads(raw)
                         await self._handle_bus_message(msg)
                         delay = initial_delay  # reset on successful message
 
-                    # Clean close: async-for ended normally.
-                    # Treat as a connection loss while still running.
-                    connection_lost = self._running
-
                 except websockets.ConnectionClosed:
-                    connection_lost = self._running
+                    pass
 
                 except Exception as e:
                     if not self._running:
@@ -204,30 +219,33 @@ class BusConnector:
                     await asyncio.sleep(delay)
                     continue
 
+                # Requests belong to this connection. Finish cancellation
+                # before reconnecting so old handlers can't send to a new bus session.
+                self._registered = False
+                await self._cancel_requests()
                 if not self._running:
                     break
-
-                if not connection_lost:
-                    continue
 
             logger.warning(
                 "Agent %s reconnecting to bus in %.1fs",
                 self.agent_id, delay,
             )
-            self._registered = False
             self._ws = None  # Clear before sleeping so heartbeat won't use the closed socket
             await asyncio.sleep(delay)
+            if not self._running:
+                break
             delay = min(delay * 2, self._max_reconnect_delay)
 
             # Reconnect and re-register using a local variable so _ws is only
             # replaced after a fully successful handshake.
+            new_ws = None
             try:
                 ws_url = self._ws_url("/v1/agent")
                 new_ws = await websockets.connect(ws_url)
                 if self._registration_payload:
                     # ``allow_nan=False`` — same strict-encoding rationale as
                     # the initial register call. On the reconnect path we
-                    # log + close + propagate via the surrounding
+                    # log + propagate via the surrounding
                     # ``except Exception`` rather than via ``RuntimeError``,
                     # since ``run()`` already absorbs reconnect failures
                     # and retries with backoff. Closes Copilot PR #25 R5 #3 / R6 #2.
@@ -245,48 +263,69 @@ class BusConnector:
                             "retry after backoff",
                             self.agent_id, e,
                         )
-                        await new_ws.close()
                         raise
                     await new_ws.send(encoded)
                     resp = json.loads(await new_ws.recv())
                     if resp.get("type") != "registered":
-                        await new_ws.close()
                         raise RuntimeError(
                             f"Agent {self.agent_id} re-registration rejected: {resp!r}"
                         )
+                if not self._running:
+                    break
                 self._registered = True
                 delay = initial_delay  # reset after successful reconnect
                 logger.info("Agent %s reconnected and re-registered", self.agent_id)
                 self._ws = new_ws  # Only assign after full successful handshake
             except Exception as e:
                 logger.warning("Reconnect failed: %s", e)
+            finally:
+                if new_ws is not None and new_ws is not self._ws:
+                    await new_ws.close()
 
     async def _handle_bus_message(self, msg: dict) -> None:
-        """Dispatch a message received from the bus."""
+        """Queue requests and handle control messages inline."""
         msg_type = msg.get("type", "")
 
         if msg_type == "request" and self._on_request:
-            # Dispatch to the agent's handler.
-            # Handlers raise exceptions for transport-level errors;
-            # any dict they return (even one with an "error" key) is a
-            # legitimate payload and gets sent as a response.
+            task = asyncio.create_task(self._handle_request(msg, self._on_request))
+            self._request_tasks.add(task)
+            task.add_done_callback(self._request_done)
+        elif msg_type == "ping":
+            await self.send({"type": "pong"})
+
+    async def _handle_request(self, msg: dict, on_request: Callable[[dict], Any]) -> None:
+        correlation_id = msg.get("correlation_id", "")
+        async with self._request_slots:
             try:
-                result = await self._on_request(msg)
+                # Returned dicts (even those with an "error" key) are payloads.
+                result = await on_request(msg)
                 await self.send({
                     "type": "response",
-                    "correlation_id": msg.get("correlation_id", ""),
+                    "correlation_id": correlation_id,
                     "result": result,
                 })
             except Exception as e:
+                logger.exception("Agent %s request %s failed", self.agent_id, correlation_id)
                 await self.send({
                     "type": "error",
-                    "correlation_id": msg.get("correlation_id", ""),
+                    "correlation_id": correlation_id,
                     "error": str(e),
                     "retryable": True,
                 })
 
-        elif msg_type == "ping":
-            await self.send({"type": "pong"})
+    def _request_done(self, task: asyncio.Task[None]) -> None:
+        self._request_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Agent %s failed to send request error", self.agent_id, exc_info=error)
+
+    async def _cancel_requests(self) -> None:
+        current = asyncio.current_task()
+        tasks = [task for task in self._request_tasks if task is not current]
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def send(self, msg: dict) -> None:
         """Send a message to the bus.
@@ -355,8 +394,9 @@ class BusConnector:
         })
 
     async def disconnect(self) -> None:
-        """Clean disconnect: deregister and close."""
+        """Cancel requests, deregister, and close."""
         self._running = False
+        await self._cancel_requests()
         if self._heartbeat_task:
             self._heartbeat_task.cancel()
             try:

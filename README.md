@@ -55,6 +55,11 @@ class ExampleAgent(BaseAgent):
 The bus service starts or discovers the agent, the agent registers its skills,
 and the bus MCP adapter exposes those skills to Claude.
 
+Handlers can run concurrently and finish out of order. An agent accepts up to
+eight simultaneous handlers by default; override `BaseAgent.max_concurrent_requests`
+on the subclass to tune the limit. Set it to `1` for handlers that must not
+overlap. Protocol pings are answered even while requests wait for a slot.
+
 ## Migration Notes
 
 New agent code should expose native `@handler` methods. Use `from_mcp` when an

@@ -44,7 +44,7 @@ from typing import Any, Callable, Mapping
 
 import httpx
 
-from khonliang_bus.connector import BusConnector
+from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
 from khonliang_bus.registry import (
     ExecutionProfile,
@@ -505,6 +505,7 @@ class BaseAgent:
     agent_type: str = "base"
     module_name: str = "agent"
     version: str = "0.0.0"
+    max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
 
     def __init__(
         self,
@@ -1148,6 +1149,7 @@ class BaseAgent:
             bus_url=self.bus_url,
             agent_id=self.agent_id,
             on_request=self._dispatch_request,
+            max_concurrent_requests=self.max_concurrent_requests,
         )
 
         # Capture launch metadata at startup. ``launch_spec`` carries the

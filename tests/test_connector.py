@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from contextlib import asynccontextmanager
+
 import pytest
+import websockets
 
 from khonliang_bus.connector import BusConnector
 
@@ -380,94 +385,139 @@ async def test_send_warns_when_not_connected():
     await c.send({"type": "heartbeat"})
 
 
-@pytest.mark.asyncio
-async def test_handle_bus_message_ping():
-    """A 'ping' message should result in a 'pong' send."""
-    sent = []
+@asynccontextmanager
+async def running_connector(on_request, **options):
+    peers = asyncio.Queue()
 
-    async def _fake_send(msg):
-        sent.append(msg)
+    async def register_peer(ws):
+        assert json.loads(await ws.recv())["type"] == "register"
+        await ws.send('{"type": "registered"}')
+        peers.put_nowait(ws)
+        await ws.wait_closed()
 
-    c = BusConnector("http://localhost:8787", "test")
-    c.send = _fake_send
+    async with websockets.serve(register_peer, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        connector = BusConnector(
+            f"http://127.0.0.1:{port}", "test-agent", on_request, **options
+        )
+        async with asyncio.timeout(5):
+            await connector.connect_and_register("test", "0.1.0", 1, [])
+        run = asyncio.create_task(connector.run())
+        try:
+            async with asyncio.timeout(5):
+                yield connector, run, peers
+        finally:
+            if not run.done():
+                async with asyncio.timeout(5):
+                    await connector.disconnect()
+                    await run
 
-    await c._handle_bus_message({"type": "ping"})
-    assert sent == [{"type": "pong"}]
 
-
-@pytest.mark.asyncio
-async def test_handle_bus_message_request_dispatched():
-    """A 'request' message is forwarded to on_request and a 'response' sent back."""
-    sent = []
-
-    async def _on_request(msg):
-        return {"answer": 42}
-
-    async def _fake_send(msg):
-        sent.append(msg)
-
-    c = BusConnector("http://localhost:8787", "test", on_request=_on_request)
-    c.send = _fake_send
-
-    await c._handle_bus_message({
+async def send_request(peer, correlation_id):
+    await peer.send(json.dumps({
         "type": "request",
-        "correlation_id": "abc",
-        "operation": "solve",
+        "correlation_id": correlation_id,
+        "operation": "test",
         "args": {},
-    })
-
-    assert len(sent) == 1
-    assert sent[0]["type"] == "response"
-    assert sent[0]["correlation_id"] == "abc"
-    assert sent[0]["result"] == {"answer": 42}
+    }))
 
 
 @pytest.mark.asyncio
-async def test_handle_bus_message_request_error_dict_is_legit_payload():
-    """Handler returning a dict with 'error' key is a legitimate response, not a transport error."""
-    sent = []
+async def test_fast_request_finishes_before_slow_request():
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
 
-    async def _on_request(msg):
-        return {"error": "not found", "detail": "no matching paper"}
+    async def on_request(msg):
+        if msg["correlation_id"] == "slow":
+            slow_started.set()
+            await release_slow.wait()
+            return {"answer": 42}
+        return {"error": "not found"}  # Still a legitimate response payload.
 
-    async def _fake_send(msg):
-        sent.append(msg)
-
-    c = BusConnector("http://localhost:8787", "test", on_request=_on_request)
-    c.send = _fake_send
-
-    await c._handle_bus_message({
-        "type": "request",
-        "correlation_id": "xyz",
-        "operation": "find",
-        "args": {},
-    })
-
-    # Should be sent as a response, not an error — the handler chose to return this
-    assert sent[0]["type"] == "response"
-    assert sent[0]["result"]["error"] == "not found"
+    async with running_connector(on_request) as (_, _, peers):
+        peer = await peers.get()
+        await send_request(peer, "slow")
+        await slow_started.wait()
+        await send_request(peer, "fast")
+        assert json.loads(await peer.recv()) == {
+            "type": "response",
+            "correlation_id": "fast",
+            "result": {"error": "not found"},
+        }
+        release_slow.set()
+        assert json.loads(await peer.recv()) == {
+            "type": "response",
+            "correlation_id": "slow",
+            "result": {"answer": 42},
+        }
 
 
 @pytest.mark.asyncio
-async def test_handle_bus_message_request_exception_sends_error():
-    """Handler raising an exception IS a transport error → error frame."""
-    sent = []
+@pytest.mark.parametrize("stop", ["disconnect", "cancel_run", "connection_loss"])
+async def test_ping_bypasses_full_request_limit_and_stopping_cancels_requests(stop):
+    slow_started = asyncio.Event()
+    slow_stopped = asyncio.Event()
+    queued_started = asyncio.Event()
 
-    async def _on_request(msg):
+    async def on_request(msg):
+        request_id = msg["correlation_id"]
+        if request_id == "slow":
+            slow_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)  # Cleanup must be awaited after cancellation.
+                slow_stopped.set()
+        if request_id == "queued":
+            queued_started.set()
+        return {"id": request_id}
+
+    async with running_connector(
+        on_request, max_concurrent_requests=1, reconnect_delay=0
+    ) as (connector, run, peers):
+        peer = await peers.get()
+        await send_request(peer, "slow")
+        await slow_started.wait()
+        await send_request(peer, "queued")
+        await peer.send('{"type": "ping"}')
+        assert json.loads(await peer.recv()) == {"type": "pong"}
+        assert not queued_started.is_set()
+
+        if stop == "connection_loss":
+            await peer.close(code=1011)
+            new_peer = await peers.get()
+            assert slow_stopped.is_set()
+            await send_request(new_peer, "new")
+            assert json.loads(await new_peer.recv()) == {
+                "type": "response",
+                "correlation_id": "new",
+                "result": {"id": "new"},
+            }
+        elif stop == "cancel_run":
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            await connector.disconnect()
+        assert slow_stopped.is_set()
+        assert not queued_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_handler_exception_is_logged_and_sends_correlated_error(caplog):
+    async def on_request(msg):
         raise RuntimeError("handler crashed")
 
-    async def _fake_send(msg):
-        sent.append(msg)
-
-    c = BusConnector("http://localhost:8787", "test", on_request=_on_request)
-    c.send = _fake_send
-
-    await c._handle_bus_message({
-        "type": "request",
-        "correlation_id": "xyz",
-        "operation": "find",
-        "args": {},
-    })
-
-    assert sent[0]["type"] == "error"
-    assert "handler crashed" in sent[0]["error"]
+    async with running_connector(on_request) as (_, _, peers):
+        peer = await peers.get()
+        await send_request(peer, "xyz")
+        assert json.loads(await peer.recv()) == {
+            "type": "error",
+            "correlation_id": "xyz",
+            "error": "handler crashed",
+            "retryable": True,
+        }
+        assert any(
+            record.exc_info and isinstance(record.exc_info[1], RuntimeError)
+            for record in caplog.records
+        )

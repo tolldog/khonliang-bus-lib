@@ -516,9 +516,13 @@ class BaseAgent:
     ):
         self.agent_id = agent_id
         self.bus_url = bus_url.rstrip("/")
-        # Request base: the TCP address, or a dummy host when bus_url is
-        # ``unix://<sock>`` (the httpx transport then dials the socket).
-        self._bus_http = http_base(self.bus_url)
+        #: Public base URL for agent->bus HTTP requests made through
+        #: ``self._http``: the TCP address (``http://host:port``) for a TCP
+        #: bus, or the dummy ``http://localhost`` when ``bus_url`` is
+        #: ``unix://<sock>`` (the client's UDS transport dials the socket).
+        #: Build bus URLs as ``f"{agent.bus_http_base}/v1/..."``; never use
+        #: ``bus_url`` directly as an HTTP base, it may be ``unix://``.
+        self.bus_http_base = http_base(self.bus_url)
         self.config_path = config_path
         self._http = async_http_client(self.bus_url, 30.0)
         self._connector: BusConnector | None = None
@@ -1506,7 +1510,7 @@ class BaseAgent:
     def _do_install(self) -> None:
         """Synchronous install — called from from_cli when command is 'install'."""
         with http_client(self.bus_url, 10.0) as client:
-            r = client.post(f"{self._bus_http}/v1/install", json={
+            r = client.post(f"{self.bus_http_base}/v1/install", json={
                 "agent_type": self.agent_type,
                 "id": self.agent_id,
                 "command": sys.executable,
@@ -1523,7 +1527,7 @@ class BaseAgent:
     def _do_uninstall(self) -> None:
         """Synchronous uninstall."""
         with http_client(self.bus_url, 10.0) as client:
-            r = client.request("DELETE", f"{self._bus_http}/v1/install/{self.agent_id}")
+            r = client.request("DELETE", f"{self.bus_http_base}/v1/install/{self.agent_id}")
             r.raise_for_status()
             try:
                 print(json.dumps(r.json(), indent=2))
@@ -1549,7 +1553,7 @@ class BaseAgent:
         """Negative-acknowledge a message for redelivery."""
         # NACK goes via HTTP since it's not part of the WebSocket protocol
         await self._http.post(
-            f"{self._bus_http}/v1/nack",
+            f"{self.bus_http_base}/v1/nack",
             json={
                 "subscriber_id": self.agent_id,
                 "message_id": message_id,
@@ -1565,7 +1569,7 @@ class BaseAgent:
     ) -> dict[str, Any]:
         """Read session context from the bus."""
         r = await self._http.get(
-            f"{self._bus_http}/v1/session/{session_id}/context",
+            f"{self.bus_http_base}/v1/session/{session_id}/context",
             params={"scope": scope},
         )
         return r.json()
@@ -1583,7 +1587,7 @@ class BaseAgent:
         if private is not None:
             body["private_ctx"] = private
         r = await self._http.post(
-            f"{self._bus_http}/v1/session/{session_id}/context",
+            f"{self.bus_http_base}/v1/session/{session_id}/context",
             json=body,
         )
         return r.json()
@@ -1618,7 +1622,7 @@ class BaseAgent:
             read=read_timeout,
         )
         r = await self._http.post(
-            f"{self._bus_http}/v1/request",
+            f"{self.bus_http_base}/v1/request",
             json=payload,
             timeout=http_timeout,
         )

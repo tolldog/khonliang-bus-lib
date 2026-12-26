@@ -73,14 +73,14 @@ def test_from_cli_bus_optional(monkeypatch):
     monkeypatch.setenv("KHONLIANG_BUS_URL", "unix:///x/bus.sock")
     agent = BaseAgent.from_cli(["--id", "a1"])
     assert agent.bus_url == "unix:///x/bus.sock"
-    assert agent._bus_http == "http://localhost"
+    assert agent.bus_http_base == "http://localhost"
 
 
 def test_from_cli_tcp_unchanged(monkeypatch):
     monkeypatch.setenv("KHONLIANG_BUS_URL", "http://env:2")
     agent = BaseAgent.from_cli(["--id", "a1", "--bus", "http://localhost:8787/"])
     assert agent.bus_url == "http://localhost:8787"
-    assert agent._bus_http == "http://localhost:8787"
+    assert agent.bus_http_base == "http://localhost:8787"
 
 
 # -- E2E: real UDS, auto-discovered ------------------------------------------
@@ -109,7 +109,7 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
         agent = BaseAgent.from_cli(["--id", "uds-agent"])
         assert agent.bus_url == f"unix://{sock}"
         try:
-            r = await agent._http.get(f"{agent._bus_http}/v1/status")
+            r = await agent._http.get(f"{agent.bus_http_base}/v1/status")
             assert r.status_code == 200
             assert "installed_agents" in r.json()
 
@@ -122,6 +122,30 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
             await conn.disconnect()
         finally:
             await agent._http.aclose()
+
+
+async def test_bus_http_base_dials_socket(tmp_path):
+    """unix:// bus: bus_http_base is the dummy host and the agent's HTTP
+    client sends requests built on it through the socket."""
+    sock = tmp_path / "bus.sock"
+    seen: list[str] = []
+
+    def process_request(conn, request):
+        seen.append(request.path)
+        return conn.respond(200, "ok")
+
+    async def noop(conn):  # pragma: no cover - never reached
+        pass
+
+    async with unix_serve(noop, str(sock), process_request=process_request):
+        agent = BaseAgent("a1", f"unix://{sock}")
+        try:
+            assert agent.bus_http_base == "http://localhost"
+            r = await agent._http.get(f"{agent.bus_http_base}/v1/ping")
+        finally:
+            await agent._http.aclose()
+    assert r.status_code == 200
+    assert seen == ["/v1/ping"]
 
 
 async def test_bus_client_http_over_uds(tmp_path):

@@ -516,10 +516,11 @@ class BaseAgent:
     ):
         self.agent_id = agent_id
         self.bus_url = bus_url.rstrip("/")
-        #: Public base URL for agent->bus HTTP requests made through
-        #: ``self._http``: the TCP address (``http://host:port``) for a TCP
-        #: bus, or the dummy ``http://localhost`` when ``bus_url`` is
-        #: ``unix://<sock>`` (the client's UDS transport dials the socket).
+        #: Public base URL for every agent->bus HTTP request (``self._http``
+        #: and the sync install/uninstall clients): ``bus_url`` itself for a
+        #: TCP bus (``http(s)://host:port``), or the dummy ``http://localhost``
+        #: when ``bus_url`` is ``unix://<sock>`` (the client's UDS transport
+        #: dials the socket).
         #: Build bus URLs as ``f"{agent.bus_http_base}/v1/..."``; never use
         #: ``bus_url`` directly as an HTTP base, it may be ``unix://``.
         self.bus_http_base = http_base(self.bus_url)

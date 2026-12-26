@@ -75,6 +75,11 @@ launch agents with local runtime state:
 python -m my_agent --id my-agent-primary --bus http://localhost:8788 --config /absolute/path/to/config.yaml
 ```
 
+`--bus` is optional. When omitted the agent resolves the bus in this order:
+`KHONLIANG_BUS_URL`, then `unix://~/.khonliang/bus.sock` if a bus is listening
+on it, then `http://localhost:8787`. Both `http://host:port` and
+`unix://<abspath>` addresses work for `--bus`.
+
 This library only passes `config_path` through to the agent instance. It does
 not define config schema, read application config, or store local state.
 

@@ -45,6 +45,7 @@ from typing import Any, Callable, Mapping
 import httpx
 
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
+from khonliang_bus.discovery import async_http_client, discover_bus, http_base, http_client
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
 from khonliang_bus.registry import (
     ExecutionProfile,
@@ -515,8 +516,11 @@ class BaseAgent:
     ):
         self.agent_id = agent_id
         self.bus_url = bus_url.rstrip("/")
+        # Request base: the TCP address, or a dummy host when bus_url is
+        # ``unix://<sock>`` (the httpx transport then dials the socket).
+        self._bus_http = http_base(self.bus_url)
         self.config_path = config_path
-        self._http = httpx.AsyncClient(timeout=30.0)
+        self._http = async_http_client(self.bus_url, 30.0)
         self._connector: BusConnector | None = None
         self._handlers: dict[str, Callable] = {}
         self._started_at: float = time.monotonic()
@@ -1113,17 +1117,26 @@ class BaseAgent:
 
     @classmethod
     def from_cli(cls, argv: list[str] | None = None) -> "BaseAgent":
-        """Parse --id, --bus, --config from command line and construct."""
+        """Parse --id, --bus, --config from command line and construct.
+
+        ``--bus`` is optional; when omitted the address comes from
+        :func:`khonliang_bus.discovery.discover_bus` (env, live
+        ``~/.khonliang/bus.sock``, then ``http://localhost:8787``).
+        """
         parser = argparse.ArgumentParser()
         parser.add_argument("--id", required=True)
-        parser.add_argument("--bus", required=True)
+        parser.add_argument(
+            "--bus",
+            default=None,
+            help="Bus address (http://host:port or unix://<sock>); auto-discovered if omitted.",
+        )
         parser.add_argument("--config", default="")
         parser.add_argument("command", nargs="?")  # install / uninstall
         args = parser.parse_args(argv)
 
         agent = cls(
             agent_id=args.id,
-            bus_url=args.bus,
+            bus_url=discover_bus(args.bus),
             config_path=args.config,
         )
 
@@ -1492,8 +1505,8 @@ class BaseAgent:
 
     def _do_install(self) -> None:
         """Synchronous install — called from from_cli when command is 'install'."""
-        with httpx.Client(timeout=10.0) as client:
-            r = client.post(f"{self.bus_url}/v1/install", json={
+        with http_client(self.bus_url, 10.0) as client:
+            r = client.post(f"{self._bus_http}/v1/install", json={
                 "agent_type": self.agent_type,
                 "id": self.agent_id,
                 "command": sys.executable,
@@ -1509,8 +1522,8 @@ class BaseAgent:
 
     def _do_uninstall(self) -> None:
         """Synchronous uninstall."""
-        with httpx.Client(timeout=10.0) as client:
-            r = client.request("DELETE", f"{self.bus_url}/v1/install/{self.agent_id}")
+        with http_client(self.bus_url, 10.0) as client:
+            r = client.request("DELETE", f"{self._bus_http}/v1/install/{self.agent_id}")
             r.raise_for_status()
             try:
                 print(json.dumps(r.json(), indent=2))
@@ -1536,7 +1549,7 @@ class BaseAgent:
         """Negative-acknowledge a message for redelivery."""
         # NACK goes via HTTP since it's not part of the WebSocket protocol
         await self._http.post(
-            f"{self.bus_url}/v1/nack",
+            f"{self._bus_http}/v1/nack",
             json={
                 "subscriber_id": self.agent_id,
                 "message_id": message_id,
@@ -1552,7 +1565,7 @@ class BaseAgent:
     ) -> dict[str, Any]:
         """Read session context from the bus."""
         r = await self._http.get(
-            f"{self.bus_url}/v1/session/{session_id}/context",
+            f"{self._bus_http}/v1/session/{session_id}/context",
             params={"scope": scope},
         )
         return r.json()
@@ -1570,7 +1583,7 @@ class BaseAgent:
         if private is not None:
             body["private_ctx"] = private
         r = await self._http.post(
-            f"{self.bus_url}/v1/session/{session_id}/context",
+            f"{self._bus_http}/v1/session/{session_id}/context",
             json=body,
         )
         return r.json()
@@ -1605,7 +1618,7 @@ class BaseAgent:
             read=read_timeout,
         )
         r = await self._http.post(
-            f"{self.bus_url}/v1/request",
+            f"{self._bus_http}/v1/request",
             json=payload,
             timeout=http_timeout,
         )

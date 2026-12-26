@@ -1,0 +1,111 @@
+"""Bus discovery + transport selection (fr_khonliang-bus-lib_042279e2).
+
+``discover_bus`` MUST stay identical in resolution order and address forms to
+khonliang-bus ``bus/discovery.py::discover_bus`` (re-exported by
+``bus/mcp_adapter.py``); see khonliang-bus ``docs/bus-transport-contract.md``.
+
+A bus address is either ``http(s)://host:port`` (TCP) or ``unix://<abspath>``
+(Unix domain socket). The helpers below turn an address into an httpx client
+plus a request base URL, and open WebSockets over the matching transport.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+from pathlib import Path
+from urllib.parse import urlparse, urlunparse
+
+import httpx
+import websockets
+
+#: Well-known bus socket. None when there's no resolvable home (unset $HOME in
+#: some containers) — UDS auto-discovery is then skipped and we fall back to TCP.
+try:
+    BUS_SOCK_PATH: Path | None = Path.home() / ".khonliang" / "bus.sock"
+except (RuntimeError, OSError):  # pragma: no cover - no resolvable home
+    BUS_SOCK_PATH = None
+
+UNIX_SCHEME = "unix://"
+#: Dummy base for HTTP over UDS: the transport dials the socket, httpx only
+#: needs a scheme+host to build request URLs.
+UDS_HTTP_BASE = "http://localhost"
+
+
+def _socket_live(path: Path) -> bool:
+    """Whether a bus is actually listening on the socket, not merely that the
+    file exists. A stale socket must not win over a healthy TCP listener."""
+    if not path.exists():
+        return False
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(0.3)
+    try:
+        probe.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def discover_bus(explicit: str | None = None) -> str:
+    """Resolve the bus address, first match wins:
+
+    1. ``explicit`` (a ``--bus`` CLI arg),
+    2. ``KHONLIANG_BUS_URL`` env var,
+    3. ``~/.khonliang/bus.sock`` if a bus is LIVE on it → ``unix://<abspath>``,
+    4. ``http://localhost:8787`` fallback.
+    """
+    if explicit:
+        return explicit
+    env = os.environ.get("KHONLIANG_BUS_URL")
+    if env and env.strip():
+        return env.strip()
+    if BUS_SOCK_PATH is not None and _socket_live(BUS_SOCK_PATH):
+        return f"unix://{BUS_SOCK_PATH}"
+    return "http://localhost:8787"
+
+
+def uds_path(bus_url: str) -> str | None:
+    """Socket path for a ``unix://`` address, else None."""
+    if bus_url.startswith(UNIX_SCHEME):
+        return bus_url[len(UNIX_SCHEME):]
+    return None
+
+
+def http_base(bus_url: str) -> str:
+    """Base URL to prefix request paths with (dummy host for UDS)."""
+    return UDS_HTTP_BASE if uds_path(bus_url) is not None else bus_url.rstrip("/")
+
+
+def async_http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
+    path = uds_path(bus_url)
+    if path is None:
+        return httpx.AsyncClient(timeout=timeout)
+    return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=path), timeout=timeout)
+
+
+def http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.Client:
+    path = uds_path(bus_url)
+    if path is None:
+        return httpx.Client(timeout=timeout)
+    return httpx.Client(transport=httpx.HTTPTransport(uds=path), timeout=timeout)
+
+
+def ws_url(bus_url: str, path: str) -> str:
+    """WebSocket URL for ``path``: ws(s) twin of the TCP address, or
+    ``ws://localhost<path>`` for UDS (the socket is dialled separately)."""
+    parsed = urlparse(http_base(bus_url) + path)
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    return urlunparse(parsed._replace(scheme=scheme))
+
+
+def ws_connect(bus_url: str, path: str):
+    """``websockets`` connect for ``path`` over the address's transport.
+
+    Returns the awaitable / async-context-manager from ``websockets``.
+    """
+    sock = uds_path(bus_url)
+    if sock is None:
+        return websockets.connect(ws_url(bus_url, path))
+    return websockets.unix_connect(sock, uri=ws_url(bus_url, path))

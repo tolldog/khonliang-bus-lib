@@ -386,13 +386,15 @@ async def test_send_warns_when_not_connected():
 
 
 @asynccontextmanager
-async def running_connector(on_request, **options):
+async def running_connector(on_request=None, *, models=None, register_ack=None, **options):
     peers = asyncio.Queue()
 
     async def register_peer(ws):
-        assert json.loads(await ws.recv())["type"] == "register"
-        await ws.send('{"type": "registered"}')
-        peers.put_nowait(ws)
+        payload = json.loads(await ws.recv())
+        assert payload["type"] == "register"
+        ack = register_ack() if register_ack is not None else {"type": "registered"}
+        await ws.send(json.dumps(ack))
+        peers.put_nowait((ws, payload))
         await ws.wait_closed()
 
     async with websockets.serve(register_peer, "127.0.0.1", 0) as server:
@@ -401,16 +403,121 @@ async def running_connector(on_request, **options):
             f"http://127.0.0.1:{port}", "test-agent", on_request, **options
         )
         async with asyncio.timeout(5):
-            await connector.connect_and_register("test", "0.1.0", 1, [])
+            response = await connector.connect_and_register("test", "0.1.0", 1, [], models=models)
         run = asyncio.create_task(connector.run())
         try:
             async with asyncio.timeout(5):
-                yield connector, run, peers
+                yield connector, run, peers, response
         finally:
             if not run.done():
                 async with asyncio.timeout(5):
                     await connector.disconnect()
                     await run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [None, {}, {"reviewer": "32B"}])
+async def test_registration_models_and_learnings_ack(models):
+    """fr_khonliang-bus-lib_de7bc465: only opted-in roles request learnings."""
+    ack = {"type": "registered", "id": "test-agent"}
+    if models:
+        ack["learnings"] = {
+            "reviewer": {
+                "model": "32B",
+                "rules": [{"learning": "Check edge cases", "confidence": 0.8, "sample_count": 2}],
+            }
+        }
+    received = []
+
+    async with running_connector(
+        models=models, register_ack=lambda: ack, on_registered=received.append
+    ) as (_, _, peers, response):
+        peer, payload = await peers.get()
+        await peer.send('{"type": "ping"}')
+        assert json.loads(await peer.recv()) == {"type": "pong"}
+        if models:
+            assert payload["models"] == models
+        else:
+            assert "models" not in payload
+        assert response == ack
+        assert received == [ack]
+
+
+@pytest.mark.asyncio
+async def test_registered_callback_failure_does_not_break_registration_or_reconnect(caplog):
+    models = {"reviewer": "32B"}
+    initial_ack = {
+        "type": "registered",
+        "id": "test-agent",
+        "learnings": {
+            "reviewer": {
+                "model": "32B",
+                "rules": [{"learning": "Check edge cases", "confidence": 0.8, "sample_count": 2}],
+            }
+        },
+    }
+    reconnect_ack = {"type": "registered", "id": "test-agent"}
+    acks = iter((initial_ack, reconnect_ack))
+    received = []
+
+    def on_registered(response):
+        received.append(response)
+        raise RuntimeError("registered callback crashed")
+
+    async with running_connector(
+        models=models,
+        register_ack=lambda: next(acks),
+        on_registered=on_registered,
+        reconnect_delay=0,
+    ) as (connector, _, peers, response):
+        peer, _ = await peers.get()
+        await peer.send('{"type": "ping"}')
+        assert json.loads(await peer.recv()) == {"type": "pong"}
+        assert response == initial_ack
+        assert received == [initial_ack]
+
+        await peer.close(code=1011)
+        new_peer, payload = await peers.get()
+        assert payload["models"] == models
+        await new_peer.send('{"type": "ping"}')
+        assert json.loads(await new_peer.recv()) == {"type": "pong"}
+        assert connector.registered
+        assert received == [initial_ack, reconnect_ack]
+        assert sum(
+            record.exc_info is not None
+            and str(record.exc_info[1]) == "registered callback crashed"
+            for record in caplog.records
+        ) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_learning_update_callback_keeps_connection_usable(raises, caplog):
+    update = {
+        "type": "learning_update",
+        "role": "reviewer",
+        "model": "32B",
+        "learning": "Check edge cases",
+        "confidence": 0.8,
+    }
+    received = []
+
+    def on_learning_update(msg):
+        received.append(msg)
+        if raises:
+            raise RuntimeError("learning update callback crashed")
+
+    async with running_connector(on_learning_update=on_learning_update) as (_, _, peers, _):
+        peer, _ = await peers.get()
+        await peer.send(json.dumps(update))
+        await peer.send('{"type": "ping"}')
+        assert json.loads(await peer.recv()) == {"type": "pong"}
+        assert received == [update]
+        if raises:
+            assert any(
+                record.exc_info and str(record.exc_info[1]) == "learning update callback crashed"
+                for record in caplog.records
+            )
 
 
 async def send_request(peer, correlation_id):
@@ -434,8 +541,8 @@ async def test_fast_request_finishes_before_slow_request():
             return {"answer": 42}
         return {"error": "not found"}  # Still a legitimate response payload.
 
-    async with running_connector(on_request) as (_, _, peers):
-        peer = await peers.get()
+    async with running_connector(on_request) as (_, _, peers, _):
+        peer, _ = await peers.get()
         await send_request(peer, "slow")
         await slow_started.wait()
         await send_request(peer, "fast")
@@ -474,8 +581,8 @@ async def test_ping_bypasses_full_request_limit_and_stopping_cancels_requests(st
 
     async with running_connector(
         on_request, max_concurrent_requests=1, reconnect_delay=0
-    ) as (connector, run, peers):
-        peer = await peers.get()
+    ) as (connector, run, peers, _):
+        peer, _ = await peers.get()
         await send_request(peer, "slow")
         await slow_started.wait()
         await send_request(peer, "queued")
@@ -485,7 +592,7 @@ async def test_ping_bypasses_full_request_limit_and_stopping_cancels_requests(st
 
         if stop == "connection_loss":
             await peer.close(code=1011)
-            new_peer = await peers.get()
+            new_peer, _ = await peers.get()
             assert slow_stopped.is_set()
             await send_request(new_peer, "new")
             assert json.loads(await new_peer.recv()) == {
@@ -508,8 +615,8 @@ async def test_handler_exception_is_logged_and_sends_correlated_error(caplog):
     async def on_request(msg):
         raise RuntimeError("handler crashed")
 
-    async with running_connector(on_request) as (_, _, peers):
-        peer = await peers.get()
+    async with running_connector(on_request) as (_, _, peers, _):
+        peer, _ = await peers.get()
         await send_request(peer, "xyz")
         assert json.loads(await peer.recv()) == {
             "type": "error",

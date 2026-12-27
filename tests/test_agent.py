@@ -3057,3 +3057,285 @@ async def test_request_typed_normalizes_none_args_to_empty_dict(agent):
         c for c in fake.calls if c["json"]["operation"] == "ping"
     )
     assert ping_call["json"]["args"] == {}
+
+
+# ---------------------------------------------------------------------------
+# Learnings (fr_khonliang-bus-lib_de7bc465)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_map", [{}, {"planner": "qwen-32b"}])
+async def test_start_passes_opt_in_models_to_connector(agent, capture_connect, model_map):
+    agent.model_map.update(model_map)
+    with pytest.raises(RuntimeError, match="intercepted"):
+        await agent.start()
+
+    assert capture_connect["models"] == (model_map or None)
+
+
+@pytest.mark.asyncio
+async def test_start_injects_websocket_ack_and_live_update(monkeypatch):
+    import json
+
+    import websockets
+
+    registrations = asyncio.Queue()
+    injections = asyncio.Queue()
+    initial_rule = {"learning": "Check inputs", "confidence": 0.8, "sample_count": 2}
+
+    class LearningAgent(EchoAgent):
+        model_map = {"planner": "qwen-32b"}
+
+        def inject_learnings(self, role, rules):
+            super().inject_learnings(role, rules)
+            injections.put_nowait((role, rules))
+
+    async def fake_bus(ws):
+        register = json.loads(await ws.recv())
+        registrations.put_nowait((ws, register))
+        await ws.send(json.dumps({
+            "type": "registered",
+            "id": register["id"],
+            "learnings": {
+                "planner": {"model": "qwen-32b", "rules": [initial_rule]},
+            },
+        }))
+        await ws.wait_closed()
+
+    # Leave the test runner's signal handlers alone when starting the agent.
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *args: None)
+    async with websockets.serve(fake_bus, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        agent = LearningAgent(agent_id="ws-learnings", bus_url=f"http://127.0.0.1:{port}")
+        run = asyncio.create_task(agent.start())
+        try:
+            async with asyncio.timeout(5):
+                ws, register = await registrations.get()
+                assert register["type"] == "register"
+                assert register["models"] == {"planner": "qwen-32b"}
+                assert await injections.get() == ("planner", [initial_rule])
+                assert agent.learnings["planner"] == [initial_rule]
+
+                await ws.send(json.dumps({
+                    "type": "learning_update",
+                    "role": "planner",
+                    "model": "qwen-32b",
+                    "learning": "Review the plan",
+                    "confidence": 0.9,
+                }))
+                expected = [
+                    {"learning": "Review the plan", "confidence": 0.9, "sample_count": 1},
+                    initial_rule,
+                ]
+                assert await injections.get() == ("planner", expected)
+                assert agent.learnings["planner"] == expected
+        finally:
+            async with asyncio.timeout(5):
+                await agent.shutdown()
+                await run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_map", "response_model", "accept_rules"),
+    [
+        ({}, "qwen-32b", False),
+        ({"planner": "qwen-32b"}, "qwen-32b", True),
+        ({"planner": "qwen-32b"}, "qwen-7b", False),
+    ],
+)
+async def test_register_http_posts_registration_and_injects_matching_rules(
+    agent, model_map, response_model, accept_rules,
+):
+    import json
+    import os
+
+    import httpx
+
+    agent.model_map.update(model_map)
+    callback = "http://localhost:9876/callback"
+    rules = [{"learning": "Check inputs", "confidence": 0.8, "sample_count": 2}]
+    body = {
+        "id": agent.agent_id,
+        "status": "registered",
+        "learnings": {"planner": {"model": response_model, "rules": rules}},
+    }
+
+    def fake_bus(request):
+        assert request.method == "POST"
+        assert request.url == "http://localhost:9999/v1/register"
+        registration = json.loads(request.content)
+        assert registration["id"] == agent.agent_id
+        assert registration["callback"] == callback
+        assert registration["pid"] == os.getpid()
+        assert registration["version"] == "0.2.0"
+        assert {skill["name"] for skill in registration["skills"]} == {
+            "echo", "upper", "fail", "health_check", "welcome", "help",
+        }
+        assert registration["collaborations"] == [{
+            "name": "echo_and_research",
+            "description": "Echo then research",
+            "requires": {"researcher": ">=0.5.0"},
+            "steps": [{"call": "echo.echo"}, {"call": "researcher.find_papers"}],
+        }]
+        if model_map:
+            assert registration["models"] == model_map
+        else:
+            assert "models" not in registration
+        return httpx.Response(200, json=body)
+
+    await agent._http.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake_bus)) as client:
+        agent._http = client
+        assert await agent.register_http(callback) == body
+
+    assert agent.learnings == ({"planner": rules} if accept_rules else {})
+
+
+@pytest.mark.asyncio
+async def test_model_map_is_owned_by_each_agent():
+    class LearningAgent(EchoAgent):
+        model_map = {"planner": "qwen-32b"}
+
+    a = LearningAgent(agent_id="a", bus_url="http://localhost:9999")
+    b = LearningAgent(agent_id="b", bus_url="http://localhost:9999")
+    try:
+        a.model_map["planner"] = "qwen-7b"
+        assert b.model_map == LearningAgent.model_map == {"planner": "qwen-32b"}
+    finally:
+        await a.shutdown()
+        await b.shutdown()
+
+
+def test_register_learnings_filters_rules_and_replaces_stale_roles(agent):
+    agent.model_map.update(planner="qwen-32b", reviewer="qwen-32b")
+    first = {"learning": "Check inputs", "confidence": 0.7, "sample_count": 2}
+    second = {"learning": "Check outputs", "confidence": 0.9, "sample_count": 3}
+    agent.apply_register_learnings({
+        "learnings": {
+            "planner": {"model": "qwen-32b", "rules": [first, None, {}, {"learning": ""}, second]},
+            "reviewer": {"model": "qwen-32b", "rules": [second]},
+            "unknown": {"model": "qwen-32b", "rules": [first]},
+        },
+    })
+    assert agent.learnings == {"planner": [first, second], "reviewer": [second]}
+    assert agent.learnings_prompt("planner") == (
+        "Learned rules for this role:\n- Check inputs\n- Check outputs"
+    )
+
+    agent.apply_register_learnings({
+        "learnings": {
+            "planner": {"model": "qwen-32b", "rules": [second]},
+            "reviewer": {"model": "qwen-7b", "rules": [first]},
+        },
+    })
+    assert agent.learnings == {"planner": [second]}
+    assert agent.learnings_prompt("reviewer") == ""
+
+    agent.apply_register_learnings({"type": "registered"})
+    assert agent.learnings == {}
+
+
+@pytest.mark.asyncio
+async def test_register_learnings_clears_stale_rules_in_custom_store():
+    class CustomStoreAgent(EchoAgent):
+        model_map = {"planner": "qwen-32b", "reviewer": "qwen-7b"}
+
+        def inject_learnings(self, role, rules):
+            if rules:
+                self.custom_rules[role] = rules
+            else:
+                self.custom_rules.pop(role, None)
+
+    agent = CustomStoreAgent(agent_id="custom-store", bus_url="http://localhost:9999")
+    agent.custom_rules = {}
+    planner = {"model": "qwen-32b", "rules": [{"learning": "Check inputs"}]}
+    reviewer = {"model": "qwen-7b", "rules": [{"learning": "Check outputs"}]}
+    try:
+        agent.apply_register_learnings({"learnings": {"planner": planner, "reviewer": reviewer}})
+        assert agent.custom_rules == {"planner": planner["rules"], "reviewer": reviewer["rules"]}
+
+        agent.apply_register_learnings({"learnings": {"reviewer": reviewer}})
+        assert agent.custom_rules == {"reviewer": reviewer["rules"]}
+    finally:
+        await agent.shutdown()
+
+
+def test_learning_update_isolates_models_and_merges_by_confidence(agent):
+    agent.model_map["planner"] = "qwen-32b"
+    initial = {"learning": "Check inputs", "confidence": 0.8, "sample_count": 3}
+    second = {"learning": "Check outputs", "confidence": 0.9, "sample_count": 2}
+    agent.apply_register_learnings({
+        "learnings": {"planner": {"model": "qwen-32b", "rules": [second, initial]}},
+    })
+    update = {"role": "planner", "learning": "Check inputs", "model": "qwen-7b"}
+    agent._on_learning_update({**update, "confidence": 1.0})
+    assert agent.learnings["planner"] == [second, initial]
+
+    update["model"] = "qwen-32b"
+    agent._on_learning_update({**update, "confidence": 0.3})
+    assert agent.learnings["planner"] == [second, {**initial, "sample_count": 4}]
+
+    agent._on_learning_update({**update, "confidence": "0.9"})
+    upgraded = {"learning": "Check inputs", "confidence": 0.9, "sample_count": 5}
+    assert agent.learnings["planner"] == [second, upgraded]
+
+    agent._on_learning_update({**update, "learning": "Review the plan", "confidence": "bad"})
+    assert agent.learnings["planner"] == [
+        second, upgraded, {"learning": "Review the plan", "confidence": 0.7, "sample_count": 1},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_save_learning_sends_model_scoped_payload_without_local_injection(agent):
+    sent = []
+
+    class StubConnector:
+        connected = True
+
+        async def send(self, payload):
+            sent.append(payload)
+
+    agent.model_map["planner"] = "qwen-32b"
+    agent._connector = StubConnector()
+    await agent.save_learning("planner", "Check inputs", confidence=1, context="plan review")
+
+    assert sent == [{
+        "type": "save_learning",
+        "role": "planner",
+        "model": "qwen-32b",
+        "learning": "Check inputs",
+        "confidence": 1.0,
+        "context": "plan review",
+    }]
+    assert type(sent[0]["confidence"]) is float
+    assert agent.learnings_prompt("planner") == ""
+
+
+@pytest.mark.asyncio
+async def test_save_learning_rejects_unknown_role_empty_rule_and_disconnected_agent(agent):
+    from types import SimpleNamespace
+
+    agent.model_map["planner"] = "qwen-32b"
+    with pytest.raises(ValueError, match="reviewer"):
+        await agent.save_learning("reviewer", "Check inputs")
+    with pytest.raises(ValueError, match="empty"):
+        await agent.save_learning("planner", "")
+    with pytest.raises(RuntimeError, match="not connected"):
+        await agent.save_learning("planner", "Check inputs")
+
+    agent._connector = SimpleNamespace(connected=False)
+    with pytest.raises(RuntimeError, match="not connected"):
+        await agent.save_learning("planner", "Check inputs")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confidence", [float("nan"), float("inf"), -float("inf")])
+async def test_save_learning_rejects_nonfinite_confidence(agent, confidence):
+    from types import SimpleNamespace
+
+    agent.model_map["planner"] = "qwen-32b"
+    agent._connector = SimpleNamespace(connected=True)
+    with pytest.raises(ValueError, match="finite"):
+        await agent.save_learning("planner", "Check inputs", confidence=confidence)

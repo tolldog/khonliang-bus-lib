@@ -161,12 +161,16 @@ def test_decode_payload_rejects_malformed_toon():
 
 
 @requires_toon
-def test_toon_saves_tokens_on_findings_payload():
+def test_toon_saves_tokens_on_findings_payload(monkeypatch):
     tiktoken = pytest.importorskip("tiktoken")
-    try:
-        enc = tiktoken.get_encoding("o200k_base")
-    except Exception as exc:  # BPE file download unavailable offline
-        pytest.skip(f"o200k_base tokenizer unavailable: {exc}")
+    from tiktoken import load
+
+    def skip_cache_miss(_blobpath: str) -> bytes:
+        pytest.skip("o200k_base tokenizer data is not cached locally")
+
+    # Keep tiktoken's cache lookup and hash check, but never fetch on a miss.
+    monkeypatch.setattr(load, "read_file", skip_cache_miss)
+    enc = tiktoken.get_encoding("o200k_base")
 
     def tokens(text: str) -> int:
         return len(enc.encode(text))

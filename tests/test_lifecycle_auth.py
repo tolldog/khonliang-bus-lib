@@ -155,17 +155,26 @@ def test_default_token_only_for_local_bus(tmp_path, monkeypatch, _isolated_env):
     }
 
 
-@pytest.mark.parametrize("content", [None, "\n", "two words\n", "bad\x7ftoken\n"])
+@pytest.mark.parametrize(
+    "content", [None, b"\n", b"two words\n", b"bad\x7ftoken\n", b"tok\xe9secret\n"]
+)
 def test_bad_explicit_token_file_errors_without_request(bus, tmp_path, capsys, content):
     url, requests = bus
     path = tmp_path / "tok"
     if content is not None:
-        path.write_text(content)
+        path.write_bytes(content)
     assert _run(url, "install", "--token-file", str(path)) == 2
     err = capsys.readouterr().err
     assert "cannot use bus token file" in err
-    if content and content.strip():
-        assert content.strip() not in err
+    assert "secret" not in err and "words" not in err and "0xe9" not in err
+    assert requests == []
+
+
+def test_unexpandable_token_path_errors_without_request(bus, capsys):
+    url, requests = bus
+    path = "~no-such-user-bd5d7d30/bus.token"
+    assert _run(url, "install", "--token-file", path) == 2
+    assert "cannot use bus token file" in capsys.readouterr().err
     assert requests == []
 
 

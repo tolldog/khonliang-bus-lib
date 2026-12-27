@@ -38,11 +38,15 @@ def is_token_file_configured(explicit: str | None = None) -> bool:
 def resolve_token_path(explicit: str | None = None) -> Path | None:
     """The token file path per the order in the module docstring.
 
-    None when nothing is configured and there is no resolvable home.
+    None when nothing is configured and there is no resolvable home. An
+    explicit ``~user`` path that cannot be expanded raises ``OSError``.
     """
     raw = explicit or os.environ.get(TOKEN_FILE_ENV, "").strip()
     if raw:
-        return Path(raw).expanduser()
+        try:
+            return Path(raw).expanduser()
+        except RuntimeError as e:
+            raise OSError(f"bus token file {raw}: {e}") from None
     try:
         return Path.home() / ".khonliang" / "bus.token"
     except (RuntimeError, OSError):  # no resolvable home
@@ -62,7 +66,9 @@ def read_client_token(explicit: str | None = None) -> str | None:
     if path is None:
         return None
     try:
-        token = path.read_text().strip()
+        # Decoded leniently so a non-ASCII byte fails the token check below
+        # instead of surfacing in a UnicodeDecodeError message.
+        token = path.read_bytes().decode("ascii", errors="replace").strip()
     except OSError:
         if configured:
             raise

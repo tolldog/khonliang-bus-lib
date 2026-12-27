@@ -234,7 +234,9 @@ bug_khonliang-bus_bd5d7d30). The token file is resolved like the bus does it:
 (`unix://` or a loopback host). With no readable token no header is sent; a
 bus that enforces the token then answers `401`. An explicitly chosen file that
 is missing, empty or malformed is an error. Run `install` as the bus's service
-user, or give it a `0600` copy of the token through the env var.
+user, or give it a `0600` copy of the token through the env var. The token is
+sent in clear over `http://`; for a remote bus use `https://` or a private,
+encrypted network.
 
 Keep these in the app repo or local environment:
 

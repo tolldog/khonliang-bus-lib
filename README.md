@@ -16,6 +16,9 @@ or test agent behavior without booting the full bus service.
 - `BusClient` for low-level bus HTTP/WebSocket operations.
 - `BusConnector` for registration, request handling, and heartbeat plumbing.
 - `AgentTestHarness` for unit-testing agents without a running bus.
+- `khonliang_bus.codec`: opt-in TOON (spec 4.4) payload codec with a
+  `{"format": "json"|"toon", "data": ...}` envelope; JSON stays the default.
+  Install the `toon` extra (`pip install "khonliang-bus-lib[toon]"`).
 
 ## What Does Not Belong Here
 

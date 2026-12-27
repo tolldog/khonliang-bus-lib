@@ -17,9 +17,10 @@ import asyncio
 import json
 import logging
 from typing import Any, Callable
-from urllib.parse import urlparse, urlunparse
 
 import websockets
+
+from khonliang_bus.discovery import ws_connect, ws_url
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +163,7 @@ class BusConnector:
 
         ws_url = self._ws_url("/v1/agent")
         try:
-            self._ws = await websockets.connect(ws_url)
+            self._ws = await ws_connect(self.bus_url, "/v1/agent")
         except Exception as e:
             raise RuntimeError(
                 f"Agent {self.agent_id} failed to connect to bus at "
@@ -240,8 +241,7 @@ class BusConnector:
             # replaced after a fully successful handshake.
             new_ws = None
             try:
-                ws_url = self._ws_url("/v1/agent")
-                new_ws = await websockets.connect(ws_url)
+                new_ws = await ws_connect(self.bus_url, "/v1/agent")
                 if self._registration_payload:
                     # ``allow_nan=False`` — same strict-encoding rationale as
                     # the initial register call. On the reconnect path we
@@ -424,7 +424,5 @@ class BusConnector:
                 logger.warning("Heartbeat send failed: %s", e)
 
     def _ws_url(self, path: str) -> str:
-        """Convert http(s) bus URL to ws(s) URL."""
-        parsed = urlparse(self.bus_url + path)
-        scheme = "wss" if parsed.scheme == "https" else "ws"
-        return urlunparse(parsed._replace(scheme=scheme))
+        """Convert the bus address to a ws(s) URL (for messages/logging)."""
+        return ws_url(self.bus_url, path)

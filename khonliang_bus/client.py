@@ -14,10 +14,10 @@ import json
 import logging
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Sequence
-from urllib.parse import urlparse, urlunparse
 
-import httpx
 import websockets
+
+from khonliang_bus.discovery import http_base, http_client, ws_connect, ws_url
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +60,11 @@ class BusClient:
         if not base_url or not subscriber_id:
             raise ValueError("base_url and subscriber_id required")
         self.base_url = base_url.rstrip("/")
+        self._bus_http = http_base(self.base_url)
         self.subscriber_id = subscriber_id
         self.topics = list(topics or [])
         self.metadata = dict(metadata or {})
-        self._http = httpx.Client(timeout=timeout)
+        self._http = http_client(self.base_url, timeout)
 
         if register:
             try:
@@ -111,7 +112,7 @@ class BusClient:
 
     def services(self) -> list[dict[str, Any]]:
         """List all registered services."""
-        resp = self._http.get(f"{self.base_url}/v1/services")
+        resp = self._http.get(f"{self._bus_http}/v1/services")
         resp.raise_for_status()
         return resp.json() or []
 
@@ -172,8 +173,7 @@ class BusClient:
         delay = reconnect_delay
         while True:
             try:
-                ws_url = self._ws_url("/v1/subscribe")
-                async with websockets.connect(ws_url) as ws:
+                async with ws_connect(self.base_url, "/v1/subscribe") as ws:
                     await ws.send(
                         json.dumps({
                             "subscriber_id": self.subscriber_id,
@@ -207,7 +207,7 @@ class BusClient:
     # ----- helpers -----
 
     def _post(self, path: str, body: dict) -> dict:
-        resp = self._http.post(f"{self.base_url}{path}", json=body)
+        resp = self._http.post(f"{self._bus_http}{path}", json=body)
         if resp.status_code >= 400:
             raise RuntimeError(f"{path}: {resp.text}")
         if resp.headers.get("content-type", "").startswith("application/json"):
@@ -215,6 +215,4 @@ class BusClient:
         return {}
 
     def _ws_url(self, path: str) -> str:
-        parsed = urlparse(f"{self.base_url}{path}")
-        scheme = "wss" if parsed.scheme == "https" else "ws"
-        return urlunparse(parsed._replace(scheme=scheme))
+        return ws_url(self.base_url, path)

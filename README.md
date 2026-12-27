@@ -224,9 +224,17 @@ python -m my_agent --id my-agent-primary --bus http://localhost:8788 --config /a
 `KHONLIANG_BUS_URL`, then `unix://~/.khonliang/bus.sock` if a bus is listening
 on it, then `http://localhost:8787`. Both `http://host:port` and
 `unix://<abspath>` addresses work for `--bus`.
-
 This library only passes `config_path` through to the agent instance. It does
 not define config schema, read application config, or store local state.
+`python -m my_agent install` / `uninstall` call the bus's lifecycle routes,
+which require `Authorization: Bearer <token>` (khonliang-bus
+bug_khonliang-bus_bd5d7d30). The token file is resolved like the bus does it:
+`--token-file <path>`, then `KHONLIANG_BUS_TOKEN_FILE`, then
+`~/.khonliang/bus.token`. The default file is used only for a local bus
+(`unix://` or a loopback host). With no readable token no header is sent; a
+bus that enforces the token then answers `401`. An explicitly chosen file that
+is missing, empty or malformed is an error. Run `install` as the bus's service
+user, or give it a `0600` copy of the token through the env var.
 
 Keep these in the app repo or local environment:
 

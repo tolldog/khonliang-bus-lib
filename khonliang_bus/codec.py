@@ -23,8 +23,11 @@ Envelope contract (``encode_payload`` / ``decode_payload``)::
 The ``format`` discriminator keeps payloads self-describing; a TOON
 document's array headers are its inline schema, so readers need no
 out-of-band schema. ``decode_payload(encode_payload(x, format=f)) == x``
-for every JSON-model value ``x`` (with TOON's documented normalization:
-non-finite floats become ``null`` and ``-0.0`` becomes ``0``).
+for every JSON-model value ``x`` within the backend's numeric domain
+(floats and ints Python can render as decimal text; ints past
+``sys.get_int_max_str_digits()`` raise ``ValueError``), with TOON's
+documented normalization: non-finite floats become ``null`` and ``-0.0``
+becomes ``0``.
 """
 
 from __future__ import annotations
@@ -91,10 +94,19 @@ def encode_payload(value: Any, *, format: str = FORMAT_JSON) -> dict[str, Any]:
 
 
 def decode_payload(envelope: dict[str, Any]) -> Any:
-    """Inverse of :func:`encode_payload`."""
+    """Inverse of :func:`encode_payload`.
+
+    A malformed envelope (unknown ``format``, missing ``data``, non-string
+    TOON ``data``) or malformed TOON text raises ``ValueError``.
+    """
     format = envelope.get("format")
+    if format not in FORMATS:
+        raise ValueError(f"format must be one of {'|'.join(FORMATS)} (got {format!r})")
+    if "data" not in envelope:
+        raise ValueError("envelope has no 'data'")
+    data = envelope["data"]
     if format == FORMAT_JSON:
-        return envelope["data"]
-    if format == FORMAT_TOON:
-        return decode_toon(envelope["data"])
-    raise ValueError(f"format must be one of {'|'.join(FORMATS)} (got {format!r})")
+        return data
+    if not isinstance(data, str):
+        raise ValueError(f"toon data must be str (got {type(data).__name__})")
+    return decode_toon(data)

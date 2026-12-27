@@ -13,9 +13,14 @@ from pathlib import Path
 
 import pytest
 
-toon_format = pytest.importorskip("toon_format")
+from khonliang_bus import codec
 
-from khonliang_bus import codec  # noqa: E402
+try:
+    import toon_format
+except ImportError:  # the codec's TOON paths need the [toon] extra
+    toon_format = None
+
+requires_toon = pytest.mark.skipif(toon_format is None, reason="toon-format not installed")
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "toon_spec_v4.4.0"
 
@@ -29,27 +34,32 @@ def _spec_cases():
 SPEC_CASES = list(_spec_cases())
 
 
+@requires_toon
 def test_fixtures_present():
     # Guard against the parametrized tests silently collecting nothing.
     assert len(SPEC_CASES) > 100
 
 
+@requires_toon
 @pytest.mark.parametrize("case", SPEC_CASES)
 def test_encode_matches_spec_fixture(case):
     delimiter = case.get("options", {}).get("delimiter", ",")
     assert codec.encode_toon(case["input"], delimiter=delimiter) == case["expected"]
 
 
+@requires_toon
 @pytest.mark.parametrize("case", SPEC_CASES)
 def test_spec_fixture_round_trips(case):
     assert codec.decode_toon(case["expected"]) == case["input"]
 
 
+@requires_toon
 def test_spec_version_pinned_to_backend():
     assert codec.TOON_SPEC_VERSION == "4.4"
     assert toon_format.__toon_spec__ == codec.TOON_SPEC_VERSION
 
 
+@requires_toon
 def test_backend_with_other_spec_is_rejected(monkeypatch):
     monkeypatch.setattr(toon_format, "__toon_spec__", "4.2")
     with pytest.raises(codec.ToonUnavailableError, match="pinned to '4.4'"):
@@ -117,6 +127,7 @@ def test_payload_envelope_default_is_json_passthrough():
     assert codec.decode_payload(envelope) is FINDINGS_PAYLOAD
 
 
+@requires_toon
 def test_payload_envelope_toon_round_trips():
     envelope = codec.encode_payload(FINDINGS_PAYLOAD, format="toon")
     assert envelope["format"] == "toon"
@@ -134,6 +145,22 @@ def test_payload_envelope_rejects_unknown_format(bad):
         codec.decode_payload({"format": bad, "data": "a: 1"})
 
 
+@pytest.mark.parametrize(
+    "envelope",
+    [{"format": "json"}, {"format": "toon"}, {"format": "toon", "data": b"a: 1"}, {"data": 1}],
+)
+def test_decode_payload_rejects_malformed_envelope(envelope):
+    with pytest.raises(ValueError):
+        codec.decode_payload(envelope)
+
+
+@requires_toon
+def test_decode_payload_rejects_malformed_toon():
+    with pytest.raises(ValueError):
+        codec.decode_payload({"format": "toon", "data": "tags[3]: a,b"})
+
+
+@requires_toon
 def test_toon_saves_tokens_on_findings_payload():
     tiktoken = pytest.importorskip("tiktoken")
     try:

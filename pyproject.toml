@@ -10,8 +10,8 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.0.0"]
-toon = ["toon-format>=1.2,<2"]
-test = ["pytest>=8.0", "pytest-asyncio>=0.24", "toon-format>=1.2,<2", "tiktoken>=0.7"]
+toon = ["toon-format~=1.2.0"]
+test = ["pytest>=8.0", "pytest-asyncio>=0.24", "toon-format~=1.2.0", "tiktoken>=0.7"]
 
 [tool.setuptools.packages.find]
 include = ["khonliang_bus*"]

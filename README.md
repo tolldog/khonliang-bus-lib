@@ -60,6 +60,26 @@ eight simultaneous handlers by default; override `BaseAgent.max_concurrent_reque
 on the subclass to tune the limit. Set it to `1` for handlers that must not
 overlap. Protocol pings are answered even while requests wait for a slot.
 
+## Learnings (optional)
+
+Declare `model_map = {"planner": "qwen-32b"}` on your agent to receive learned
+rules for that role and model. Leave `model_map` empty to opt out. Keep
+`model_map` fixed after `start()` because models are captured at registration.
+Call `self.learnings_prompt("planner")` when building the role's system prompt
+and prepend the returned block if it isn't empty.
+
+The bus returns rules at registration. With `learning_update` push support,
+the bus also pushes updates over the WebSocket without a restart. Override
+`inject_learnings(role, rules)` if your agent needs to react to changes. Live
+updates call it with the full merged list built from `self.learnings`, so
+call `super()` to maintain that store and keep the prompt helper working.
+An empty list clears the role's rules.
+
+While connected over WebSocket, use
+`await self.save_learning("planner", "Check the inputs before planning")` to
+submit a rule to the bus. You can also pass `confidence` and `context`. The
+local rules change when the bus pushes an update, not when you submit the rule.
+
 ## Migration Notes
 
 New agent code should expose native `@handler` methods. Use `from_mcp` when an

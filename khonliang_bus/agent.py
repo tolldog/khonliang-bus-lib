@@ -39,6 +39,7 @@ import sys
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
+from math import isfinite
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
@@ -507,6 +508,7 @@ class BaseAgent:
     module_name: str = "agent"
     version: str = "0.0.0"
     max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
+    model_map: dict[str, str] = {}
 
     def __init__(
         self,
@@ -525,6 +527,8 @@ class BaseAgent:
         #: ``bus_url`` directly as an HTTP base, it may be ``unix://``.
         self.bus_http_base = http_base(self.bus_url)
         self.config_path = config_path
+        self.model_map = dict(getattr(self, "model_map", None) or {})
+        self.learnings: dict[str, list[dict]] = {}
         self._http = async_http_client(self.bus_url, 30.0)
         self._connector: BusConnector | None = None
         self._handlers: dict[str, Callable] = {}
@@ -1118,6 +1122,130 @@ class BaseAgent:
         """Return collaborative flows this agent declares. Override in subclass."""
         return []
 
+    def _registration_collaborations(self) -> list[dict]:
+        return [
+            {
+                "name": c.name,
+                "description": c.description,
+                "requires": c.requires,
+                "steps": c.steps,
+            }
+            for c in self.register_collaborations()
+        ]
+
+    # -- learnings (fr_khonliang-bus-lib_de7bc465) --
+
+    def inject_learnings(self, role: str, rules: list[dict]) -> None:
+        """Replace a role's learned rules, or clear them when rules is empty.
+
+        Live updates call this hook with the full merged list built from
+        :attr:`learnings`. Overrides should call super() to maintain that
+        store and keep :meth:`learnings_prompt` working.
+        """
+        if rules:
+            self.learnings[role] = list(rules)
+        else:
+            self.learnings.pop(role, None)
+
+    def learnings_prompt(self, role: str) -> str:
+        """Return the role's learned rules for prepending to a system prompt."""
+        rules = self.learnings.get(role)
+        if not rules:
+            return ""
+        return "Learned rules for this role:\n" + "\n".join(
+            f"- {rule['learning']}" for rule in rules
+        )
+
+    def apply_register_learnings(self, response: dict) -> None:
+        """Replace learned rules with the model-matched registration snapshot."""
+        learnings = response.get("learnings")
+        stale_roles = set(self.model_map) | self.learnings.keys()
+        if isinstance(learnings, dict):
+            for role, entry in learnings.items():
+                if (
+                    role not in self.model_map
+                    or not isinstance(entry, dict)
+                    or entry.get("model") != self.model_map[role]
+                ):
+                    continue
+                rules = entry.get("rules")
+                if not isinstance(rules, list):
+                    continue
+                self.inject_learnings(role, [
+                    rule for rule in rules
+                    if isinstance(rule, dict)
+                    and isinstance(rule.get("learning"), str)
+                    and rule["learning"]
+                ])
+                stale_roles.discard(role)
+
+        # The bus omits learnings when there are none, including on reconnect.
+        for role in stale_roles:
+            self.inject_learnings(role, [])
+
+    def _on_learning_update(self, msg: dict) -> None:
+        """Merge a live update into the role with the same configured model."""
+        role, learning = msg.get("role"), msg.get("learning")
+        if (
+            not isinstance(role, str)
+            or role not in self.model_map
+            or msg.get("model") != self.model_map[role]
+            or not isinstance(learning, str)
+            or not learning
+        ):
+            return
+
+        def rule_confidence(rule: dict) -> float:
+            try:
+                value = float(rule.get("confidence", 0.7))
+            except (TypeError, ValueError, OverflowError):
+                return 0.7
+            return value if isfinite(value) else 0.7
+
+        confidence = rule_confidence(msg)
+        merged = list(self.learnings.get(role, ()))
+        for i, rule in enumerate(merged):
+            if rule["learning"] == learning:
+                try:
+                    sample_count = int(rule.get("sample_count", 1))
+                except (TypeError, ValueError, OverflowError):
+                    sample_count = 1
+                merged[i] = {
+                    **rule,
+                    "confidence": max(rule_confidence(rule), confidence),
+                    "sample_count": sample_count + 1,
+                }
+                break
+        else:
+            merged.append({"learning": learning, "confidence": confidence, "sample_count": 1})
+        merged.sort(key=rule_confidence, reverse=True)
+        self.inject_learnings(role, merged)
+
+    async def save_learning(
+        self, role: str, learning: str, confidence: float = 0.7, context: str = "",
+    ) -> None:
+        """Submit a learned rule to the bus; local rules change on its push."""
+        if role not in self.model_map:
+            raise ValueError(f"Unknown learning role: {role!r}")
+        if not learning:
+            raise ValueError("Learning text must not be empty.")
+        if self._connector is None or not self._connector.connected:
+            raise RuntimeError(
+                f"Agent {self.agent_id} is not connected to the bus. "
+                "Call start() before saving learnings."
+            )
+        confidence = float(confidence)
+        if not isfinite(confidence):
+            raise ValueError("Learning confidence must be finite.")
+        await self._connector.send({
+            "type": "save_learning",
+            "role": role,
+            "model": self.model_map[role],
+            "learning": learning,
+            "confidence": confidence,
+            "context": context,
+        })
+
     # -- lifecycle --
 
     @classmethod
@@ -1154,6 +1282,24 @@ class BaseAgent:
 
         return agent
 
+    async def register_http(self, callback: str) -> dict:
+        """Register a callback-based agent and apply the bus's learned rules."""
+        payload = {
+            "id": self.agent_id,
+            "callback": callback,
+            "pid": os.getpid(),
+            "version": self.version,
+            "skills": [s.to_dict() for s in self._all_skills()],
+            "collaborations": self._registration_collaborations(),
+        }
+        if self.model_map:
+            payload["models"] = self.model_map
+        response = await self._http.post(f"{self.bus_http_base}/v1/register", json=payload)
+        response.raise_for_status()
+        body = response.json()
+        self.apply_register_learnings(body)
+        return body
+
     async def start(self) -> None:
         """Connect to bus via WebSocket, register, and handle requests.
 
@@ -1161,13 +1307,15 @@ class BaseAgent:
         client. The bus sends requests over the same connection.
         """
         skills = self._all_skills()
-        collabs = self.register_collaborations()
+        collaborations = self._registration_collaborations()
 
         self._connector = BusConnector(
             bus_url=self.bus_url,
             agent_id=self.agent_id,
             on_request=self._dispatch_request,
             max_concurrent_requests=self.max_concurrent_requests,
+            on_registered=self.apply_register_learnings,
+            on_learning_update=self._on_learning_update,
         )
 
         # Capture launch metadata at startup. ``launch_spec`` carries the
@@ -1275,18 +1423,11 @@ class BaseAgent:
                 version=self.version,
                 pid=os.getpid(),
                 skills=[s.to_dict() for s in skills],
-                collaborations=[
-                    {
-                        "name": c.name,
-                        "description": c.description,
-                        "requires": c.requires,
-                        "steps": c.steps,
-                    }
-                    for c in collabs
-                ],
+                collaborations=collaborations,
                 launch_spec=launch_spec,
                 launch_info=launch_info,
                 welcome=welcome,
+                models=dict(self.model_map) or None,
             )
 
         except Exception:

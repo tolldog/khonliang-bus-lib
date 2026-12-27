@@ -33,13 +33,15 @@ class BusConnector:
     Handles the multiplexed protocol:
 
     Agent → Bus:
-      register, heartbeat, response, error, publish, gap, deregister
+      register, heartbeat, response, error, publish, gap, save_learning, deregister
 
     Bus → Agent:
-      registered, request, ping, pong
+      registered, request, ping, pong, learning_update
 
     ``max_concurrent_requests`` limits simultaneous handlers. Requests
     waiting for a slot do not block the receive loop or protocol pings.
+    ``on_registered`` and ``on_learning_update`` are synchronous callbacks
+    invoked inline with the corresponding bus messages.
     """
 
     def __init__(
@@ -52,12 +54,16 @@ class BusConnector:
         max_reconnect_delay: float = 60.0,
         *,
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
+        on_registered: Callable[[dict], Any] | None = None,
+        on_learning_update: Callable[[dict], Any] | None = None,
     ):
         if max_concurrent_requests < 1:
             raise ValueError("max_concurrent_requests must be at least 1")
         self.bus_url = bus_url.rstrip("/")
         self.agent_id = agent_id
         self._on_request = on_request
+        self._on_registered = on_registered
+        self._on_learning_update = on_learning_update
         self._request_slots = asyncio.Semaphore(max_concurrent_requests)
         self._request_tasks: set[asyncio.Task[None]] = set()
         self._heartbeat_interval = heartbeat_interval
@@ -101,8 +107,9 @@ class BusConnector:
         launch_spec: dict | None = None,
         launch_info: dict | None = None,
         welcome: dict | None = None,
-    ) -> None:
-        """Connect to the bus and register.
+        models: dict[str, str] | None = None,
+    ) -> dict:
+        """Connect to the bus and return the registration acknowledgment.
 
         ``launch_spec`` declares how to re-spawn an agent of this id
         (``executable``, ``args``, ``cwd``, ``config`` — ``args`` is the
@@ -121,6 +128,9 @@ class BusConnector:
         :mod:`khonliang_bus.launch` and ``fr_khonliang-bus-lib_2cfc0de6``
         / ``fr_khonliang-bus-lib_cccaa6a9``.
 
+        A non-empty ``models`` map requests learnings scoped to those roles
+        and models (``fr_khonliang-bus-lib_de7bc465``).
+
         Raises RuntimeError if the bus is unreachable or registration fails.
         """
         self._registration_payload = {
@@ -138,6 +148,8 @@ class BusConnector:
             self._registration_payload["launch_info"] = launch_info
         if welcome is not None:
             self._registration_payload["welcome"] = welcome
+        if models:
+            self._registration_payload["models"] = models
 
         # Validate serializability BEFORE opening the websocket — a bad
         # payload (NaN/Inf or non-serializable values) should fail fast
@@ -180,6 +192,15 @@ class BusConnector:
 
         self._registered = True
         logger.info("Agent %s registered with bus via WebSocket", self.agent_id)
+        self._notify_registered(resp)
+        return resp
+
+    def _notify_registered(self, response: dict) -> None:
+        if self._on_registered is not None:
+            try:
+                self._on_registered(response)
+            except Exception:
+                logger.exception("Agent %s on_registered callback failed", self.agent_id)
 
     async def run(self) -> None:
         """Main loop: receive messages from bus, dispatch requests.
@@ -240,6 +261,7 @@ class BusConnector:
             # Reconnect and re-register using a local variable so _ws is only
             # replaced after a fully successful handshake.
             new_ws = None
+            resp = None
             try:
                 new_ws = await ws_connect(self.bus_url, "/v1/agent")
                 if self._registration_payload:
@@ -276,6 +298,8 @@ class BusConnector:
                 delay = initial_delay  # reset after successful reconnect
                 logger.info("Agent %s reconnected and re-registered", self.agent_id)
                 self._ws = new_ws  # Only assign after full successful handshake
+                if resp is not None:
+                    self._notify_registered(resp)
             except Exception as e:
                 logger.warning("Reconnect failed: %s", e)
             finally:
@@ -292,6 +316,11 @@ class BusConnector:
             task.add_done_callback(self._request_done)
         elif msg_type == "ping":
             await self.send({"type": "pong"})
+        elif msg_type == "learning_update" and self._on_learning_update is not None:
+            try:
+                self._on_learning_update(msg)
+            except Exception:
+                logger.exception("Agent %s on_learning_update callback failed", self.agent_id)
 
     async def _handle_request(self, msg: dict, on_request: Callable[[dict], Any]) -> None:
         correlation_id = msg.get("correlation_id", "")

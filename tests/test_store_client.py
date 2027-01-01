@@ -301,7 +301,7 @@ async def test_ambiguous_write_is_not_retried_through_baseagent_transport(id):
         raise httpx.ReadTimeout("response lost", request=request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-        agent = SimpleNamespace(bus_url="http://bus.invalid", _http=http)
+        agent = SimpleNamespace(bus_url="http://bus.invalid", bus_http_base="http://bus.invalid", _http=http)
         agent.request = BaseAgent.request.__get__(agent)
         with pytest.raises(StoreUnavailable, match="no confirmed Store response") as error:
             await StoreClient(agent, timeout=7).artifact_create(kind="k", title="t", content="data", id=id)

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import websockets
 
 from khonliang_bus import (
     BaseAgent,
@@ -44,7 +45,7 @@ async def test_concurrent_handlers_keep_their_own_context_including_in_threads()
     agent = Agent("inspector", "http://bus.invalid")
 
     async def dispatch(context, first):
-        result = await agent._dispatch_request({
+        result = await agent._dispatch_ws_request({
             "operation": "inspect", "args": {"first": first},
             "trace_id": context.trace_id, "session_id": context.session_id,
             "origin": context.origin, "principal": context.principal,
@@ -73,7 +74,7 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
         async def outer(self, args):
             with pytest.raises(RuntimeError, match="handler failed"):
                 await self._dispatch_request({
-                    "operation": "inner", "args": {"origin": "agent"},
+                    "operation": "inner", "origin": "agent", "principal": "claimed-agent",
                 })
             return current_request()
 
@@ -86,13 +87,67 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
 
     agent = Agent("inspector", "http://bus.invalid")
     async with agent._http:
-        result = await agent._dispatch_request({
+        result = await agent._dispatch_ws_request({
             "operation": "outer", "trace_id": "outer-trace", "origin": "operator",
         })
     assert result == RequestContext("outer-trace", None, "operator", None)
     assert current_request() is None
     assert current_origin() == "unknown"
     assert not origin_is_trusted()
+
+
+async def test_only_websocket_delivery_can_set_request_origin(monkeypatch):
+    class Agent(BaseAgent):
+        @handler("inspect")
+        async def inspect(self, args):
+            request = current_request()
+            return {
+                "trace_id": request.trace_id,
+                "session_id": request.session_id,
+                "origin": request.origin,
+                "principal": request.principal,
+                "trusted": origin_is_trusted(),
+            }
+
+    frame = {
+        "type": "request", "correlation_id": "inspect-1", "operation": "inspect",
+        "trace_id": "trace-1", "session_id": "session-1", "origin": "agent",
+        "principal": "on-host-agent",
+    }
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *args: None)
+    reply = loop.create_future()
+
+    async def bus(ws):
+        await ws.recv()
+        await ws.send('{"type": "registered"}')
+        await ws.send(json.dumps(frame))
+        reply.set_result(json.loads(await ws.recv()))
+        await ws.wait_closed()
+
+    async with websockets.serve(bus, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        agent = Agent("inspector", f"http://127.0.0.1:{port}")
+        # A callback can supply the same JSON as the bus; the transport is
+        # the only thing that distinguishes the two invocations.
+        assert await agent._dispatch_request(frame) == {
+            "trace_id": "trace-1", "session_id": "session-1",
+            "origin": "unknown", "principal": None, "trusted": False,
+        }
+        run = asyncio.create_task(agent.start())
+        try:
+            result = await asyncio.wait_for(reply, 3)
+        finally:
+            await agent.shutdown()
+            await asyncio.wait_for(run, 3)
+
+    assert result == {
+        "type": "response", "correlation_id": "inspect-1",
+        "result": {
+            "trace_id": "trace-1", "session_id": "session-1",
+            "origin": "agent", "principal": "on-host-agent", "trusted": True,
+        },
+    }
 
 
 def test_injected_token_is_removed_from_subprocess_environment(monkeypatch):
@@ -186,7 +241,7 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
     agent = Agent("forwarder", "http://bus.invalid")
     assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in os.environ
     async with agent._http:
-        await agent._dispatch_request({
+        await agent._dispatch_ws_request({
             "operation": "forward", "trace_id": "parent", "origin": "mcp",
         })
         await agent.request(agent_type="downstream", operation="outside")

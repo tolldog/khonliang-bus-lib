@@ -1331,7 +1331,7 @@ class BaseAgent:
         self._connector = BusConnector(
             bus_url=self.bus_url,
             agent_id=self.agent_id,
-            on_request=self._dispatch_request,
+            on_request=self._dispatch_ws_request,
             max_concurrent_requests=self.max_concurrent_requests,
             on_registered=self.apply_register_learnings,
             on_learning_update=self._on_learning_update,
@@ -1482,8 +1482,16 @@ class BaseAgent:
 
     # -- request dispatch --
 
-    async def _dispatch_request(self, msg: dict) -> Any:
+    async def _dispatch_ws_request(self, msg: dict) -> Any:
+        """Handle a request received over the bus WebSocket."""
+        return await self._dispatch_request(msg, from_websocket=True)
+
+    async def _dispatch_request(self, msg: dict, *, from_websocket: bool = False) -> Any:
         """Route a bus request to the matching @handler method.
+
+        Origin and principal are only authoritative on the bus WebSocket.
+        Direct dispatch (including HTTP callbacks) keeps the trace and session
+        IDs, but does not authenticate those callers.
 
         Raises exceptions for transport-level errors (unknown operation,
         handler crashes). The connector catches these and sends an error
@@ -1538,8 +1546,8 @@ class BaseAgent:
         token = _request_context.set(RequestContext(
             trace_id=msg.get("trace_id"),
             session_id=msg.get("session_id"),
-            origin=msg.get("origin") or "unknown",
-            principal=msg.get("principal"),
+            origin=(msg.get("origin") or "unknown") if from_websocket else "unknown",
+            principal=msg.get("principal") if from_websocket else None,
         ))
         try:
             return await handler_fn(args)

@@ -75,6 +75,9 @@ propagate it with `contextvars.copy_context().run(...)` before checking trust
 or making a nested bus call. Without context, `current_request()` returns
 `None`, `current_origin()` returns `"unknown"`, and `origin_is_trusted()`
 returns `False`. Only `agent` and `operator` origins can receive private content.
+Origin and principal are accepted only from the bus WebSocket. HTTP callbacks
+retain trace and session IDs, but always see origin `"unknown"` and no principal,
+regardless of the request body.
 
 `BaseAgent.request()`, `request_typed()`, and `StoreClient(agent)` pass along
 the current trace as `parent_trace_id` so a nested call cannot gain trust by

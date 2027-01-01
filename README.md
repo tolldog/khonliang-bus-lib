@@ -223,10 +223,23 @@ python -m my_agent --id my-agent-primary --bus http://localhost:8788 --config /a
 `--bus` is optional. When omitted the agent resolves the bus in this order:
 `KHONLIANG_BUS_URL`, then `unix://~/.khonliang/bus.sock` if a bus is listening
 on it, then `http://localhost:8787`. Both `http://host:port` and
-`unix://<abspath>` addresses work for `--bus`.
+`unix://<abspath>` addresses work for `--bus`. This library only passes
+`config_path` through to the agent instance. It does not define config schema,
+read application config, or store local state.
 
-This library only passes `config_path` through to the agent instance. It does
-not define config schema, read application config, or store local state.
+`python -m my_agent install` / `uninstall` call the bus's lifecycle routes,
+which require `Authorization: Bearer <token>` (khonliang-bus
+bug_khonliang-bus_bd5d7d30). They use `--token-file <path>`, then
+`KHONLIANG_BUS_TOKEN_FILE`, then `KHONLIANG_BUS_TOKEN` (value), then
+`~/.khonliang/bus.token`. Request-origin credentials (`KHONLIANG_BUS_ORIGIN_TOKEN`
+and `KHONLIANG_BUS_ORIGIN_TOKEN_FILE`) are separate and are never sent on these
+routes. The default lifecycle token file is used only for a local bus
+(`unix://` or a loopback host). With no readable token no header is sent; a
+bus that enforces the token then answers `401`. An explicitly chosen file that
+is missing, empty or malformed is an error. Run `install` as the bus's service
+user, or give it a `0600` copy of the token through the env var. The token is
+sent in clear over `http://`; for a remote bus use `https://` or a private,
+encrypted network.
 
 Keep these in the app repo or local environment:
 

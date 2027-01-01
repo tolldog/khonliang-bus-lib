@@ -111,9 +111,15 @@ def async_http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.Asy
     return httpx.AsyncClient(transport=transport, timeout=timeout, auth=_BusTokenAuth())
 
 
-def http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.Client:
+def http_client(
+    bus_url: str, timeout: float | httpx.Timeout, *, lifecycle: bool = False,
+) -> httpx.Client:
     path = uds_path(bus_url)
     transport = httpx.HTTPTransport(uds=path) if path is not None else None
+    if lifecycle:
+        # The caller supplies only lifecycle credentials. Do not fall back
+        # to the origin token or send the lifecycle token to a proxy.
+        return httpx.Client(transport=transport, timeout=timeout, trust_env=False)
     return httpx.Client(transport=transport, timeout=timeout, auth=_BusTokenAuth())
 
 

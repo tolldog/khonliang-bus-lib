@@ -144,7 +144,9 @@ def test_unreadable_token_file_warns_once_and_recovers(tmp_path, monkeypatch, ca
 async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_path, credential):
     token_file = tmp_path / "test-token"
     token_file.write_text("test-file\n", encoding="ascii")
-    monkeypatch.setenv("KHONLIANG_BUS_TOKEN_FILE", str(token_file))
+    lifecycle_file = tmp_path / "lifecycle-token"
+    lifecycle_file.write_text("test-lifecycle\n", encoding="ascii")
+    monkeypatch.setenv("KHONLIANG_BUS_TOKEN_FILE", str(lifecycle_file))
     if credential:
         monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(token_file))
     if credential == "env":

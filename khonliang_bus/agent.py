@@ -45,6 +45,7 @@ from typing import Any, Callable, Mapping
 
 import httpx
 
+from khonliang_bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, lifecycle_headers
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
 from khonliang_bus.context import (
     RequestContext,
@@ -1255,7 +1256,7 @@ class BaseAgent:
 
     @classmethod
     def from_cli(cls, argv: list[str] | None = None) -> "BaseAgent":
-        """Parse --id, --bus, --config from command line and construct.
+        """Parse agent options and optional lifecycle credentials from the CLI.
 
         ``--bus`` is optional; when omitted the address comes from
         :func:`khonliang_bus.discovery.discover_bus` (env, live
@@ -1269,6 +1270,15 @@ class BaseAgent:
             help="Bus address (http://host:port or unix://<sock>); auto-discovered if omitted.",
         )
         parser.add_argument("--config", default="")
+        parser.add_argument(
+            "--token-file",
+            default=None,
+            help=(
+                "Bus token file for install/uninstall. Default: env "
+                f"{TOKEN_FILE_ENV}, then {TOKEN_ENV}, then ~/.khonliang/bus.token if present "
+                "and the bus is local (unix:// or a loopback host)."
+            ),
+        )
         parser.add_argument("command", nargs="?")  # install / uninstall
         args = parser.parse_args(argv)
 
@@ -1278,11 +1288,15 @@ class BaseAgent:
             config_path=args.config,
         )
 
-        if args.command == "install":
-            agent._do_install()
-            sys.exit(0)
-        elif args.command == "uninstall":
-            agent._do_uninstall()
+        if args.command in ("install", "uninstall"):
+            try:
+                headers = lifecycle_headers(agent.bus_url, args.token_file)
+            except (OSError, ValueError) as exc:
+                parser.error(f"cannot use bus token file: {exc}")
+            if args.command == "install":
+                agent._do_install(headers)
+            else:
+                agent._do_uninstall(headers)
             sys.exit(0)
 
         return agent
@@ -1662,11 +1676,19 @@ class BaseAgent:
         return None
 
     # -- install/uninstall (HTTP — these are one-shot, not WebSocket) --
+    #
+    # Both routes require the bus token (khonliang_bus.auth). ``auth_headers``
+    # None resolves it from the env var / default file; from_cli passes the
+    # headers it resolved with ``--token-file``. ``trust_env=False``: talk to
+    # the bus directly, never through an ambient HTTP(S)_PROXY, which would
+    # also receive the token.
 
-    def _do_install(self) -> None:
+    def _do_install(self, auth_headers: Mapping[str, str] | None = None) -> None:
         """Synchronous install — called from from_cli when command is 'install'."""
-        with http_client(self.bus_url, 10.0) as client:
-            r = client.post(f"{self.bus_http_base}/v1/install", json={
+        if auth_headers is None:
+            auth_headers = lifecycle_headers(self.bus_url)
+        with http_client(self.bus_url, 10.0, lifecycle=True) as client:
+            r = client.post(f"{self.bus_http_base}/v1/install", headers=auth_headers, json={
                 "agent_type": self.agent_type,
                 "id": self.agent_id,
                 "command": sys.executable,
@@ -1680,10 +1702,16 @@ class BaseAgent:
             except (json.JSONDecodeError, ValueError):
                 print(r.text)
 
-    def _do_uninstall(self) -> None:
+    def _do_uninstall(self, auth_headers: Mapping[str, str] | None = None) -> None:
         """Synchronous uninstall."""
-        with http_client(self.bus_url, 10.0) as client:
-            r = client.request("DELETE", f"{self.bus_http_base}/v1/install/{self.agent_id}")
+        if auth_headers is None:
+            auth_headers = lifecycle_headers(self.bus_url)
+        with http_client(self.bus_url, 10.0, lifecycle=True) as client:
+            r = client.request(
+                "DELETE",
+                f"{self.bus_http_base}/v1/install/{self.agent_id}",
+                headers=auth_headers,
+            )
             r.raise_for_status()
             try:
                 print(json.dumps(r.json(), indent=2))

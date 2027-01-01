@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
@@ -22,12 +23,13 @@ _warned_files: set[str] = set()
 
 @dataclass(frozen=True, slots=True)
 class RequestContext:
-    """Metadata supplied by the bus for one dispatched request."""
+    """Bus metadata and local delivery transport for one dispatched request."""
 
     trace_id: str | None
     session_id: str | None
     origin: str
     principal: str | None
+    transport: Literal["http", "ws"] = "http"
 
 
 _request_context: ContextVar[RequestContext | None] = ContextVar(
@@ -101,8 +103,15 @@ def _read_file_token(path: str) -> str:
         return token
 
 
+def _origin_credentials_suppressed() -> bool:
+    request = current_request()
+    return request is not None and request.transport != "ws"
+
+
 def bus_request_headers() -> dict[str, str]:
-    """Return the bus bearer header, stripping the injected token from the environment."""
+    """Return the bus bearer header, except during untrusted direct dispatch."""
+    if _origin_credentials_suppressed():
+        return {}
     token = _read_environment_token()
     if not token and (path := os.environ.get(_TOKEN_FILE_ENV)):
         token = _read_file_token(path)

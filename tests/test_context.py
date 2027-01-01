@@ -55,8 +55,8 @@ async def test_concurrent_handlers_keep_their_own_context_including_in_threads()
             second_finished.set()
         return result
 
-    trusted = RequestContext("first", "session-one", "agent", "producer")
-    untrusted = RequestContext("second", "session-two", "mcp", "mcp")
+    trusted = RequestContext("first", "session-one", "agent", "producer", transport="ws")
+    untrusted = RequestContext("second", "session-two", "mcp", "mcp", transport="ws")
     async with agent._http:
         first = asyncio.create_task(dispatch(trusted, True))
         try:
@@ -90,7 +90,7 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
         result = await agent._dispatch_ws_request({
             "operation": "outer", "trace_id": "outer-trace", "origin": "operator",
         })
-    assert result == RequestContext("outer-trace", None, "operator", None)
+    assert result == RequestContext("outer-trace", None, "operator", None, transport="ws")
     assert current_request() is None
     assert current_origin() == "unknown"
     assert not origin_is_trusted()
@@ -196,7 +196,8 @@ def test_unreadable_token_file_warns_once_and_recovers(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("credential", ["env", "file", None])
-async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_path, credential):
+@pytest.mark.parametrize("transport", ["http", "ws"])
+async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_path, credential, transport):
     token_file = tmp_path / "test-token"
     token_file.write_text("test-file\n", encoding="ascii")
     lifecycle_file = tmp_path / "lifecycle-token"
@@ -227,6 +228,11 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
             await self.request(agent_type="downstream", operation="ping")
             await self.request_typed("downstream", "lookup")
             await StoreClient(self).artifact_list()
+            await self._http.post(
+                f"{self.bus_http_base}/v1/request",
+                headers={"Authorization": "Bearer test-explicit"},
+                json={"operation": "explicit", **bus_request_fields()},
+            )
             async with async_client(transport=httpx.MockTransport(respond)) as raw_http:
                 await raw_http.post(
                     f"{self.bus_http_base}/v1/request",
@@ -240,18 +246,22 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
     monkeypatch.setattr(httpx, "AsyncClient", mock_client)
     agent = Agent("forwarder", "http://bus.invalid")
     assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in os.environ
+    dispatch = agent._dispatch_ws_request if transport == "ws" else agent._dispatch_request
     async with agent._http:
-        await agent._dispatch_ws_request({
-            "operation": "forward", "trace_id": "parent", "origin": "mcp",
-        })
+        await dispatch({"operation": "forward", "trace_id": "parent", "origin": "mcp"})
         await agent.request(agent_type="downstream", operation="outside")
 
     assert [body["operation"] for body, _ in seen] == [
-        "ping", "help", "lookup", "artifact_list", "raw", "outside",
+        "ping", "help", "lookup", "artifact_list", "explicit", "raw", "outside",
     ]
     for body, auth in seen[:-1]:
         assert body["parent_trace_id"] == "parent"
         assert "origin" not in body
-        assert auth == expected_auth
+        if transport == "http":
+            assert auth is None
+        elif body["operation"] == "explicit":
+            assert auth == "Bearer test-explicit"
+        else:
+            assert auth == expected_auth
     assert "parent_trace_id" not in seen[-1][0]
     assert seen[-1][1] == expected_auth

@@ -77,7 +77,8 @@ or making a nested bus call. Without context, `current_request()` returns
 returns `False`. Only `agent` and `operator` origins can receive private content.
 Origin and principal are accepted only from the bus WebSocket. HTTP callbacks
 retain trace and session IDs, but always see origin `"unknown"` and no principal,
-regardless of the request body.
+regardless of the request body. Outbound bus calls made from a callback do not
+include the agent's origin bearer, so downstream requests remain untrusted.
 
 `BaseAgent.request()`, `request_typed()`, and `StoreClient(agent)` pass along
 the current trace as `parent_trace_id` so a nested call cannot gain trust by

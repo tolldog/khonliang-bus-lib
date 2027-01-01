@@ -1548,6 +1548,7 @@ class BaseAgent:
             session_id=msg.get("session_id"),
             origin=(msg.get("origin") or "unknown") if from_websocket else "unknown",
             principal=msg.get("principal") if from_websocket else None,
+            transport="ws" if from_websocket else "http",
         ))
         try:
             return await handler_fn(args)

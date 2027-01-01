@@ -32,7 +32,7 @@ For testing::
     result = await harness.call("do_thing", {"x": "hello"})
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from khonliang_bus.agent import (
     BaseAgent,

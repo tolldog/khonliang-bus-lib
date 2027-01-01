@@ -47,11 +47,7 @@ import httpx
 
 from khonliang_bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, lifecycle_headers
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
-from khonliang_bus.context import (
-    RequestContext,
-    _request_context,
-    bus_request_fields,
-)
+from khonliang_bus.context import _request_scope, bus_request_fields
 from khonliang_bus.discovery import async_http_client, discover_bus, http_base, http_client
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
 from khonliang_bus.registry import (
@@ -1331,7 +1327,7 @@ class BaseAgent:
         self._connector = BusConnector(
             bus_url=self.bus_url,
             agent_id=self.agent_id,
-            on_request=self._dispatch_ws_request,
+            on_request=self._dispatch_request,
             max_concurrent_requests=self.max_concurrent_requests,
             on_registered=self.apply_register_learnings,
             on_learning_update=self._on_learning_update,
@@ -1482,11 +1478,7 @@ class BaseAgent:
 
     # -- request dispatch --
 
-    async def _dispatch_ws_request(self, msg: dict) -> Any:
-        """Handle a request received over the bus WebSocket."""
-        return await self._dispatch_request(msg, from_websocket=True)
-
-    async def _dispatch_request(self, msg: dict, *, from_websocket: bool = False) -> Any:
+    async def _dispatch_request(self, msg: dict) -> Any:
         """Route a bus request to the matching @handler method.
 
         Origin and principal are only authoritative on the bus WebSocket.
@@ -1543,17 +1535,8 @@ class BaseAgent:
             if error is not None:
                 return {"error": error}
 
-        token = _request_context.set(RequestContext(
-            trace_id=msg.get("trace_id"),
-            session_id=msg.get("session_id"),
-            origin=(msg.get("origin") or "unknown") if from_websocket else "unknown",
-            principal=msg.get("principal") if from_websocket else None,
-            transport="ws" if from_websocket else "http",
-        ))
-        try:
+        with _request_scope(msg):
             return await handler_fn(args)
-        finally:
-            _request_context.reset(token)
 
     def _skill_for_operation(self, operation: str) -> "Skill | None":
         """Lazy-cached skill lookup by operation name.

@@ -18,6 +18,13 @@ from khonliang_bus import (
     handler,
     origin_is_trusted,
 )
+from khonliang_bus.connector import BusConnector
+from khonliang_bus.context import _request_scope
+
+
+async def _dispatch_websocket(agent, msg):
+    with _request_scope(msg, from_websocket=True):
+        return await agent._dispatch_request(msg)
 
 
 @pytest.mark.parametrize("origin, trusted", [
@@ -45,7 +52,7 @@ async def test_concurrent_handlers_keep_their_own_context_including_in_threads()
     agent = Agent("inspector", "http://bus.invalid")
 
     async def dispatch(context, first):
-        result = await agent._dispatch_ws_request({
+        result = await _dispatch_websocket(agent, {
             "operation": "inspect", "args": {"first": first},
             "trace_id": context.trace_id, "session_id": context.session_id,
             "origin": context.origin, "principal": context.principal,
@@ -87,7 +94,7 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
 
     agent = Agent("inspector", "http://bus.invalid")
     async with agent._http:
-        result = await agent._dispatch_ws_request({
+        result = await _dispatch_websocket(agent, {
             "operation": "outer", "trace_id": "outer-trace", "origin": "operator",
         })
     assert result == RequestContext("outer-trace", None, "operator", None, transport="ws")
@@ -96,7 +103,8 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
     assert not origin_is_trusted()
 
 
-async def test_only_websocket_delivery_can_set_request_origin(monkeypatch):
+@pytest.mark.parametrize("custom_connector", [False, True])
+async def test_only_websocket_delivery_can_set_request_origin(monkeypatch, custom_connector):
     class Agent(BaseAgent):
         @handler("inspect")
         async def inspect(self, args):
@@ -134,7 +142,13 @@ async def test_only_websocket_delivery_can_set_request_origin(monkeypatch):
             "trace_id": "trace-1", "session_id": "session-1",
             "origin": "unknown", "principal": None, "trusted": False,
         }
-        run = asyncio.create_task(agent.start())
+        if custom_connector:
+            connector = BusConnector(agent.bus_url, agent.agent_id, on_request=agent._dispatch_request)
+            agent._connector = connector
+            await connector.connect_and_register(agent.agent_type, agent.version, os.getpid(), [])
+            run = asyncio.create_task(connector.run())
+        else:
+            run = asyncio.create_task(agent.start())
         try:
             result = await asyncio.wait_for(reply, 3)
         finally:
@@ -246,9 +260,12 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
     monkeypatch.setattr(httpx, "AsyncClient", mock_client)
     agent = Agent("forwarder", "http://bus.invalid")
     assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in os.environ
-    dispatch = agent._dispatch_ws_request if transport == "ws" else agent._dispatch_request
+    frame = {"operation": "forward", "trace_id": "parent", "origin": "mcp"}
     async with agent._http:
-        await dispatch({"operation": "forward", "trace_id": "parent", "origin": "mcp"})
+        if transport == "ws":
+            await _dispatch_websocket(agent, frame)
+        else:
+            await agent._dispatch_request(frame)
         await agent.request(agent_type="downstream", operation="outside")
 
     assert [body["operation"] for body, _ in seen] == [

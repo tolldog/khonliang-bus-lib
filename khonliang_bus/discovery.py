@@ -95,6 +95,7 @@ class _BusTokenAuth(httpx.Auth):
 
     @staticmethod
     def _needs_token(request: httpx.Request) -> bool:
+        """Strip Authorization when credentials are suppressed; otherwise fill it if absent."""
         if _origin_credentials_suppressed():
             request.headers.pop("Authorization", None)
             return False

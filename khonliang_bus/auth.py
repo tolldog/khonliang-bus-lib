@@ -7,7 +7,8 @@ identical to khonliang-bus ``bus/auth.py``:
 
 1. an explicit path (``--token-file``),
 2. ``KHONLIANG_BUS_TOKEN_FILE`` env var,
-3. ``~/.khonliang/bus.token`` (next to ``bus.sock``).
+3. ``KHONLIANG_BUS_TOKEN`` env var (token value),
+4. ``~/.khonliang/bus.token`` (next to ``bus.sock``).
 
 As in the bus's MCP adapter, the default file belongs to the local bus, so it
 is sent only to a local bus (``unix://`` or a loopback host); an explicitly
@@ -24,6 +25,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 TOKEN_FILE_ENV = "KHONLIANG_BUS_TOKEN_FILE"
+TOKEN_ENV = "KHONLIANG_BUS_TOKEN"
 
 # Visible ASCII, no whitespace: always a valid HTTP header value, so a bad
 # token file can never surface in a header-validation error message.
@@ -62,6 +64,11 @@ def read_client_token(explicit: str | None = None) -> str | None:
     ``ValueError``. Neither error message contains the file's contents.
     """
     configured = is_token_file_configured(explicit)
+    if not configured and TOKEN_ENV in os.environ:
+        token = os.environ[TOKEN_ENV].strip()
+        if not _TOKEN_RE.fullmatch(token):
+            raise ValueError(f"{TOKEN_ENV} must hold one printable-ASCII token")
+        return token
     path = resolve_token_path(explicit)
     if path is None:
         return None
@@ -100,7 +107,7 @@ def lifecycle_headers(bus_url: str, token_file: str | None = None) -> dict[str, 
 
     Raises ``OSError`` / ``ValueError`` as :func:`read_client_token` does.
     """
-    if not (is_token_file_configured(token_file) or is_local_bus(bus_url)):
+    if not (is_token_file_configured(token_file) or TOKEN_ENV in os.environ or is_local_bus(bus_url)):
         return {}
     token = read_client_token(token_file)
     return {"Authorization": f"Bearer {token}"} if token else {}

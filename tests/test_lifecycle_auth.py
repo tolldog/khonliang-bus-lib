@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from khonliang_bus import BaseAgent
-from khonliang_bus.auth import TOKEN_FILE_ENV, lifecycle_headers
+from khonliang_bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, lifecycle_headers
 
 
 class _Recorder(BaseHTTPRequestHandler):
@@ -61,6 +61,7 @@ def _isolated_env(monkeypatch, tmp_path):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv(TOKEN_FILE_ENV, raising=False)
+    monkeypatch.delenv(TOKEN_ENV, raising=False)
     return home
 
 
@@ -78,8 +79,9 @@ def _run(bus_url, command, *extra):
     return exc.value.code
 
 
-def test_token_file_flag_sent_on_install_and_uninstall(bus, tmp_path, capsys):
+def test_token_file_flag_sent_on_install_and_uninstall(bus, tmp_path, capsys, monkeypatch):
     url, requests = bus
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-origin")
     token = _token_file(tmp_path / "tok")
     assert _run(url, "install", "--token-file", str(tmp_path / "tok")) == 0
     assert _run(url, "uninstall", "--token-file", str(tmp_path / "tok")) == 0
@@ -95,6 +97,8 @@ def test_resolution_order(bus, tmp_path, monkeypatch, _isolated_env):
     url, requests = bus
     default = _token_file(_isolated_env / ".khonliang" / "bus.token")
     _run(url, "install")
+    monkeypatch.setenv(TOKEN_ENV, "test-value")
+    _run(url, "install")
     env = _token_file(tmp_path / "env.token")
     monkeypatch.setenv(TOKEN_FILE_ENV, str(tmp_path / "env.token"))
     _run(url, "install")
@@ -102,13 +106,15 @@ def test_resolution_order(bus, tmp_path, monkeypatch, _isolated_env):
     _run(url, "install", "--token-file", str(tmp_path / "flag.token"))
     assert [auth for _, _, auth in requests] == [
         f"Bearer {default}",
+        "Bearer test-value",
         f"Bearer {env}",
         f"Bearer {flag}",
     ]
 
 
-def test_no_token_file_sends_no_header(bus):
+def test_no_lifecycle_token_sends_no_header_even_with_origin_token(bus, monkeypatch):
     url, requests = bus
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-origin")
     assert _run(url, "install") == 0
     assert _run(url, "uninstall") == 0
     assert [auth for _, _, auth in requests] == [None, None]

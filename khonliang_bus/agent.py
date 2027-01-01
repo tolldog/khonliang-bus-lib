@@ -45,7 +45,7 @@ from typing import Any, Callable, Mapping
 
 import httpx
 
-from khonliang_bus.auth import TOKEN_FILE_ENV, lifecycle_headers
+from khonliang_bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, lifecycle_headers
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
 from khonliang_bus.context import (
     RequestContext,
@@ -1275,7 +1275,7 @@ class BaseAgent:
             default=None,
             help=(
                 "Bus token file for install/uninstall. Default: env "
-                f"{TOKEN_FILE_ENV}, then ~/.khonliang/bus.token if present "
+                f"{TOKEN_FILE_ENV}, then {TOKEN_ENV}, then ~/.khonliang/bus.token if present "
                 "and the bus is local (unix:// or a loopback host)."
             ),
         )

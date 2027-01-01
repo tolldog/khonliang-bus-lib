@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 import websockets
 
+from khonliang_bus.context import _request_scope
 from khonliang_bus.discovery import ws_connect, ws_url
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,7 @@ class BusConnector:
 
     ``max_concurrent_requests`` limits simultaneous handlers. Requests
     waiting for a slot do not block the receive loop or protocol pings.
+    ``on_request`` runs in the request context of its WebSocket frame.
     ``on_registered`` and ``on_learning_update`` are synchronous callbacks
     invoked inline with the corresponding bus messages.
     """
@@ -327,7 +329,8 @@ class BusConnector:
         async with self._request_slots:
             try:
                 # Returned dicts (even those with an "error" key) are payloads.
-                result = await on_request(msg)
+                with _request_scope(msg, from_websocket=True):
+                    result = await on_request(msg)
                 await self.send({
                     "type": "response",
                     "correlation_id": correlation_id,

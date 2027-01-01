@@ -47,11 +47,7 @@ import httpx
 
 from khonliang_bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, lifecycle_headers
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
-from khonliang_bus.context import (
-    RequestContext,
-    _request_context,
-    bus_request_fields,
-)
+from khonliang_bus.context import _request_scope, bus_request_fields
 from khonliang_bus.discovery import async_http_client, discover_bus, http_base, http_client
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
 from khonliang_bus.registry import (
@@ -1485,6 +1481,10 @@ class BaseAgent:
     async def _dispatch_request(self, msg: dict) -> Any:
         """Route a bus request to the matching @handler method.
 
+        Origin and principal are only authoritative on the bus WebSocket.
+        Direct dispatch (including HTTP callbacks) keeps the trace and session
+        IDs, but does not authenticate those callers.
+
         Raises exceptions for transport-level errors (unknown operation,
         handler crashes). The connector catches these and sends an error
         message to the bus. Handler return values — even dicts with an
@@ -1535,16 +1535,8 @@ class BaseAgent:
             if error is not None:
                 return {"error": error}
 
-        token = _request_context.set(RequestContext(
-            trace_id=msg.get("trace_id"),
-            session_id=msg.get("session_id"),
-            origin=msg.get("origin") or "unknown",
-            principal=msg.get("principal"),
-        ))
-        try:
+        with _request_scope(msg):
             return await handler_fn(args)
-        finally:
-            _request_context.reset(token)
 
     def _skill_for_operation(self, operation: str) -> "Skill | None":
         """Lazy-cached skill lookup by operation name.

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from typing import Literal
 
 logger = logging.getLogger(__name__)
 
@@ -22,22 +25,52 @@ _warned_files: set[str] = set()
 
 @dataclass(frozen=True, slots=True)
 class RequestContext:
-    """Metadata supplied by the bus for one dispatched request."""
+    """Bus metadata and local delivery transport for one dispatched request."""
 
     trace_id: str | None
     session_id: str | None
     origin: str
     principal: str | None
+    transport: Literal["http", "ws"] = "http"
 
 
-_request_context: ContextVar[RequestContext | None] = ContextVar(
-    "khonliang_bus_request_context", default=None,
+@dataclass(frozen=True, slots=True)
+class _RequestBinding:
+    context: RequestContext
+    websocket_frame: dict | None
+
+
+_request_binding: ContextVar[_RequestBinding | None] = ContextVar(
+    "khonliang_bus_request_binding", default=None,
 )
+
+
+@contextmanager
+def _request_scope(msg: dict, *, from_websocket: bool = False) -> Iterator[None]:
+    current = _request_binding.get()
+    # Only reuse trust for the exact frame handed to the connector callback.
+    # The handler itself does not carry that binding into nested dispatches.
+    if not from_websocket and current is not None and current.websocket_frame is msg:
+        context = current.context
+    else:
+        context = RequestContext(
+            trace_id=msg.get("trace_id"),
+            session_id=msg.get("session_id"),
+            origin=(msg.get("origin") or "unknown") if from_websocket else "unknown",
+            principal=msg.get("principal") if from_websocket else None,
+            transport="ws" if from_websocket else "http",
+        )
+    token = _request_binding.set(_RequestBinding(context, msg if from_websocket else None))
+    try:
+        yield
+    finally:
+        _request_binding.reset(token)
 
 
 def current_request() -> RequestContext | None:
     """Return the active handler's context, if any."""
-    return _request_context.get()
+    binding = _request_binding.get()
+    return binding.context if binding is not None else None
 
 
 def current_origin() -> str:
@@ -101,8 +134,16 @@ def _read_file_token(path: str) -> str:
         return token
 
 
+def _origin_credentials_suppressed() -> bool:
+    """Suppress credentials for direct dispatch, not for work outside a request."""
+    request = current_request()
+    return request is not None and request.transport != "ws"
+
+
 def bus_request_headers() -> dict[str, str]:
-    """Return the bus bearer header, stripping the injected token from the environment."""
+    """Return the bus bearer header, except during untrusted direct dispatch."""
+    if _origin_credentials_suppressed():
+        return {}
     token = _read_environment_token()
     if not token and (path := os.environ.get(_TOKEN_FILE_ENV)):
         token = _read_file_token(path)

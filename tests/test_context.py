@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import websockets
 
 from khonliang_bus import (
     BaseAgent,
@@ -17,6 +18,13 @@ from khonliang_bus import (
     handler,
     origin_is_trusted,
 )
+from khonliang_bus.connector import BusConnector
+from khonliang_bus.context import _request_scope
+
+
+async def _dispatch_websocket(agent, msg):
+    with _request_scope(msg, from_websocket=True):
+        return await agent._dispatch_request(msg)
 
 
 @pytest.mark.parametrize("origin, trusted", [
@@ -44,7 +52,7 @@ async def test_concurrent_handlers_keep_their_own_context_including_in_threads()
     agent = Agent("inspector", "http://bus.invalid")
 
     async def dispatch(context, first):
-        result = await agent._dispatch_request({
+        result = await _dispatch_websocket(agent, {
             "operation": "inspect", "args": {"first": first},
             "trace_id": context.trace_id, "session_id": context.session_id,
             "origin": context.origin, "principal": context.principal,
@@ -54,8 +62,8 @@ async def test_concurrent_handlers_keep_their_own_context_including_in_threads()
             second_finished.set()
         return result
 
-    trusted = RequestContext("first", "session-one", "agent", "producer")
-    untrusted = RequestContext("second", "session-two", "mcp", "mcp")
+    trusted = RequestContext("first", "session-one", "agent", "producer", transport="ws")
+    untrusted = RequestContext("second", "session-two", "mcp", "mcp", transport="ws")
     async with agent._http:
         first = asyncio.create_task(dispatch(trusted, True))
         try:
@@ -73,7 +81,7 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
         async def outer(self, args):
             with pytest.raises(RuntimeError, match="handler failed"):
                 await self._dispatch_request({
-                    "operation": "inner", "args": {"origin": "agent"},
+                    "operation": "inner", "origin": "agent", "principal": "claimed-agent",
                 })
             return current_request()
 
@@ -86,13 +94,74 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
 
     agent = Agent("inspector", "http://bus.invalid")
     async with agent._http:
-        result = await agent._dispatch_request({
+        result = await _dispatch_websocket(agent, {
             "operation": "outer", "trace_id": "outer-trace", "origin": "operator",
         })
-    assert result == RequestContext("outer-trace", None, "operator", None)
+    assert result == RequestContext("outer-trace", None, "operator", None, transport="ws")
     assert current_request() is None
     assert current_origin() == "unknown"
     assert not origin_is_trusted()
+
+
+@pytest.mark.parametrize("custom_connector", [False, True])
+async def test_only_websocket_delivery_can_set_request_origin(monkeypatch, custom_connector):
+    class Agent(BaseAgent):
+        @handler("inspect")
+        async def inspect(self, args):
+            request = current_request()
+            return {
+                "trace_id": request.trace_id,
+                "session_id": request.session_id,
+                "origin": request.origin,
+                "principal": request.principal,
+                "trusted": origin_is_trusted(),
+            }
+
+    frame = {
+        "type": "request", "correlation_id": "inspect-1", "operation": "inspect",
+        "trace_id": "trace-1", "session_id": "session-1", "origin": "agent",
+        "principal": "on-host-agent",
+    }
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *args: None)
+    reply = loop.create_future()
+
+    async def bus(ws):
+        await ws.recv()
+        await ws.send('{"type": "registered"}')
+        await ws.send(json.dumps(frame))
+        reply.set_result(json.loads(await ws.recv()))
+        await ws.wait_closed()
+
+    async with websockets.serve(bus, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        agent = Agent("inspector", f"http://127.0.0.1:{port}")
+        # A callback can supply the same JSON as the bus; the transport is
+        # the only thing that distinguishes the two invocations.
+        assert await agent._dispatch_request(frame) == {
+            "trace_id": "trace-1", "session_id": "session-1",
+            "origin": "unknown", "principal": None, "trusted": False,
+        }
+        if custom_connector:
+            connector = BusConnector(agent.bus_url, agent.agent_id, on_request=agent._dispatch_request)
+            agent._connector = connector
+            await connector.connect_and_register(agent.agent_type, agent.version, os.getpid(), [])
+            run = asyncio.create_task(connector.run())
+        else:
+            run = asyncio.create_task(agent.start())
+        try:
+            result = await asyncio.wait_for(reply, 3)
+        finally:
+            await agent.shutdown()
+            await asyncio.wait_for(run, 3)
+
+    assert result == {
+        "type": "response", "correlation_id": "inspect-1",
+        "result": {
+            "trace_id": "trace-1", "session_id": "session-1",
+            "origin": "agent", "principal": "on-host-agent", "trusted": True,
+        },
+    }
 
 
 def test_injected_token_is_removed_from_subprocess_environment(monkeypatch):
@@ -141,7 +210,8 @@ def test_unreadable_token_file_warns_once_and_recovers(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("credential", ["env", "file", None])
-async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_path, credential):
+@pytest.mark.parametrize("transport", ["http", "ws"])
+async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_path, credential, transport):
     token_file = tmp_path / "test-token"
     token_file.write_text("test-file\n", encoding="ascii")
     lifecycle_file = tmp_path / "lifecycle-token"
@@ -172,6 +242,11 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
             await self.request(agent_type="downstream", operation="ping")
             await self.request_typed("downstream", "lookup")
             await StoreClient(self).artifact_list()
+            await self._http.post(
+                f"{self.bus_http_base}/v1/request",
+                headers={"Authorization": "Bearer test-explicit"},
+                json={"operation": "explicit", **bus_request_fields()},
+            )
             async with async_client(transport=httpx.MockTransport(respond)) as raw_http:
                 await raw_http.post(
                     f"{self.bus_http_base}/v1/request",
@@ -185,18 +260,25 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
     monkeypatch.setattr(httpx, "AsyncClient", mock_client)
     agent = Agent("forwarder", "http://bus.invalid")
     assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in os.environ
+    frame = {"operation": "forward", "trace_id": "parent", "origin": "mcp"}
     async with agent._http:
-        await agent._dispatch_request({
-            "operation": "forward", "trace_id": "parent", "origin": "mcp",
-        })
+        if transport == "ws":
+            await _dispatch_websocket(agent, frame)
+        else:
+            await agent._dispatch_request(frame)
         await agent.request(agent_type="downstream", operation="outside")
 
     assert [body["operation"] for body, _ in seen] == [
-        "ping", "help", "lookup", "artifact_list", "raw", "outside",
+        "ping", "help", "lookup", "artifact_list", "explicit", "raw", "outside",
     ]
     for body, auth in seen[:-1]:
         assert body["parent_trace_id"] == "parent"
         assert "origin" not in body
-        assert auth == expected_auth
+        if transport == "http":
+            assert auth is None
+        elif body["operation"] == "explicit":
+            assert auth == "Bearer test-explicit"
+        else:
+            assert auth == expected_auth
     assert "parent_trace_id" not in seen[-1][0]
     assert seen[-1][1] == expected_auth

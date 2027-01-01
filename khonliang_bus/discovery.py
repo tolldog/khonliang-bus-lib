@@ -21,7 +21,12 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 import websockets
 
-from khonliang_bus.context import _TOKEN_FILE_ENV, _read_environment_token, bus_request_headers
+from khonliang_bus.context import (
+    _TOKEN_FILE_ENV,
+    _origin_credentials_suppressed,
+    _read_environment_token,
+    bus_request_headers,
+)
 
 #: Well-known bus socket. None when there's no resolvable home (unset $HOME in
 #: some containers) — UDS auto-discovery is then skipped and we fall back to TCP.
@@ -88,15 +93,23 @@ class _BusTokenAuth(httpx.Auth):
         # launches a child process. Capture and scrub the injected token now.
         _read_environment_token()
 
+    @staticmethod
+    def _needs_token(request: httpx.Request) -> bool:
+        """Strip Authorization when credentials are suppressed; otherwise fill it if absent."""
+        if _origin_credentials_suppressed():
+            request.headers.pop("Authorization", None)
+            return False
+        return "Authorization" not in request.headers
+
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        if "Authorization" not in request.headers:
+        if self._needs_token(request):
             request.headers.update(bus_request_headers())
         yield request
 
     async def async_auth_flow(
         self, request: httpx.Request,
     ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        if "Authorization" not in request.headers:
+        if self._needs_token(request):
             if os.environ.get(_TOKEN_FILE_ENV):
                 headers = await asyncio.to_thread(bus_request_headers)
             else:

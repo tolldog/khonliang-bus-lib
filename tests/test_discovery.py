@@ -124,14 +124,14 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
             await agent._http.aclose()
 
 
-async def test_bus_http_base_dials_socket(tmp_path):
-    """unix:// bus: bus_http_base is the dummy host and the agent's HTTP
-    client sends requests built on it through the socket."""
+async def test_bus_http_base_dials_socket(tmp_path, monkeypatch):
+    """unix:// bus: the agent's HTTP requests dial the socket and authenticate."""
+    monkeypatch.setenv("KHONLIANG_BUS_TOKEN", "test-agent")
     sock = tmp_path / "bus.sock"
-    seen: list[str] = []
+    seen = []
 
     def process_request(conn, request):
-        seen.append(request.path)
+        seen.append((request.path, request.headers.get("Authorization")))
         return conn.respond(200, "ok")
 
     async def noop(conn):  # pragma: no cover - never reached
@@ -145,14 +145,17 @@ async def test_bus_http_base_dials_socket(tmp_path):
         finally:
             await agent._http.aclose()
     assert r.status_code == 200
-    assert seen == ["/v1/ping"]
+    assert seen == [("/v1/ping", "Bearer test-agent")]
 
 
-async def test_bus_client_http_over_uds(tmp_path):
-    """BusClient's sync HTTP path dials the socket too."""
+async def test_bus_client_http_over_uds(tmp_path, monkeypatch):
+    """BusClient's sync HTTP path dials the socket and authenticates too."""
+    monkeypatch.setenv("KHONLIANG_BUS_TOKEN", "test-client")
     sock = tmp_path / "bus.sock"
+    seen = []
 
     def process_request(conn, request):
+        seen.append(request.headers.get("Authorization"))
         return conn.respond(200, "[]")
 
     async def noop(conn):  # pragma: no cover - never reached
@@ -165,3 +168,4 @@ async def test_bus_client_http_over_uds(tmp_path):
         finally:
             client._http.close()
     assert services == []
+    assert seen == ["Bearer test-client"]

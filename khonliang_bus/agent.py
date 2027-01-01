@@ -46,6 +46,12 @@ from typing import Any, Callable, Mapping
 import httpx
 
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
+from khonliang_bus.context import (
+    RequestContext,
+    _request_context,
+    bus_request_fields,
+    bus_request_headers,
+)
 from khonliang_bus.discovery import async_http_client, discover_bus, http_base, http_client
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
 from khonliang_bus.registry import (
@@ -1516,7 +1522,16 @@ class BaseAgent:
             if error is not None:
                 return {"error": error}
 
-        return await handler_fn(args)
+        token = _request_context.set(RequestContext(
+            trace_id=msg.get("trace_id"),
+            session_id=msg.get("session_id"),
+            origin=msg.get("origin") or "unknown",
+            principal=msg.get("principal"),
+        ))
+        try:
+            return await handler_fn(args)
+        finally:
+            _request_context.reset(token)
 
     def _skill_for_operation(self, operation: str) -> "Skill | None":
         """Lazy-cached skill lookup by operation name.
@@ -1745,12 +1760,13 @@ class BaseAgent:
         timeout: float = 30.0,
         response_mode: str = "raw",
     ) -> dict:
-        """Make a request to another agent via the bus."""
+        """Make a request to another agent via the bus, preserving request lineage."""
         payload: dict[str, Any] = {
             "operation": operation,
             "args": args or {},
             "timeout": timeout,
             "response_mode": response_mode,
+            **bus_request_fields(),
         }
         if agent_id:
             payload["agent_id"] = agent_id
@@ -1766,6 +1782,7 @@ class BaseAgent:
         r = await self._http.post(
             f"{self.bus_http_base}/v1/request",
             json=payload,
+            headers=bus_request_headers(),
             timeout=http_timeout,
         )
         return r.json()

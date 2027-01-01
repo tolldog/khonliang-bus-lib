@@ -556,7 +556,7 @@ async def test_request_sets_http_timeout_from_bus_timeout(agent):
             return {"result": "ok"}
 
     class FakeHTTP:
-        async def post(self, url, *, json=None, timeout=None):
+        async def post(self, url, *, json=None, timeout=None, headers=None):
             captured["url"] = url
             captured["json"] = json
             captured["timeout"] = timeout
@@ -582,7 +582,7 @@ async def test_request_buffer_preserves_bus_timeout_payload(agent):
             return {"error": "timeout", "trace_id": "t-slow"}
 
     class FakeHTTP:
-        async def post(self, url, *, json=None, timeout=None):
+        async def post(self, url, *, json=None, timeout=None, headers=None):
             assert json["timeout"] == 1
             assert timeout.read == 6.0
             await asyncio.sleep(0.01)
@@ -2247,7 +2247,7 @@ class _FakeBusHTTP:
         self.scripted = scripted_responses
         self.calls: list[dict[str, Any]] = []
 
-    async def post(self, url, *, json=None, timeout=None):
+    async def post(self, url, *, json=None, timeout=None, headers=None):
         self.calls.append({"url": url, "json": json, "timeout": timeout})
         # Pull the response keyed on the operation in the request body.
         op = (json or {}).get("operation", "")
@@ -2370,7 +2370,7 @@ async def test_request_typed_falls_back_when_schema_fetch_fails(agent, caplog):
         def __init__(self):
             self.calls = []
 
-        async def post(self, url, *, json=None, timeout=None):
+        async def post(self, url, *, json=None, timeout=None, headers=None):
             self.calls.append((json or {}).get("operation"))
             op = (json or {}).get("operation", "")
             if op == "help":
@@ -2415,7 +2415,7 @@ async def test_request_typed_caches_negative_lookup_to_avoid_retry_storm(agent):
         def __init__(self):
             self.calls = []
 
-        async def post(self_inner, url, *, json=None, timeout=None):
+        async def post(self_inner, url, *, json=None, timeout=None, headers=None):
             nonlocal fail_count
             op = (json or {}).get("operation", "")
             self_inner.calls.append(op)
@@ -2541,7 +2541,7 @@ async def test_request_typed_caches_per_agent_type_no_cross_talk(agent):
                 "developer": {"diff": {"type": "object", "required": True}},
             }
 
-        async def post(self, url, *, json=None, timeout=None):
+        async def post(self, url, *, json=None, timeout=None, headers=None):
             payload = json or {}
             agent_type = payload.get("agent_type", "")
             op = payload.get("operation", "")
@@ -2657,7 +2657,7 @@ async def test_request_typed_handles_realistic_bus_envelope_with_extra_keys(agen
         def __init__(self):
             self.calls: list[str] = []
 
-        async def post(self_inner, url, *, json=None, timeout=None):
+        async def post(self_inner, url, *, json=None, timeout=None, headers=None):
             op = (json or {}).get("operation", "")
             self_inner.calls.append(op)
             if op == "help":
@@ -2759,7 +2759,7 @@ async def test_request_typed_negative_cache_sentinel_distinct_from_empty_schema(
         def __init__(self):
             self.calls: list[str] = []
 
-        async def post(self_inner, url, *, json=None, timeout=None):
+        async def post(self_inner, url, *, json=None, timeout=None, headers=None):
             op = (json or {}).get("operation", "")
             self_inner.calls.append(op)
             if op == "help":
@@ -2829,7 +2829,7 @@ async def test_request_typed_stampede_real_schema_overwrites_failure_sentinel(ag
         def __init__(self):
             self.calls: list[str] = []
 
-        async def post(self_inner, url, *, json=None, timeout=None):
+        async def post(self_inner, url, *, json=None, timeout=None, headers=None):
             nonlocal sibling_injected
             op = (json or {}).get("operation", "")
             self_inner.calls.append(op)
@@ -2903,7 +2903,7 @@ async def test_request_typed_real_schema_not_overwritten_by_sentinel(agent):
     sibling_wrote_real = False
 
     class _SiblingWritesRealHTTP:
-        async def post(self_inner, url, *, json=None, timeout=None):
+        async def post(self_inner, url, *, json=None, timeout=None, headers=None):
             nonlocal sibling_wrote_real
             op = (json or {}).get("operation", "")
             if op == "help" and not sibling_wrote_real:
@@ -2986,7 +2986,7 @@ async def test_fetch_remote_schema_warns_on_non_dict_envelope(agent, caplog):
     import logging
 
     class _NonDictHTTP:
-        async def post(self_inner, url, *, json=None, timeout=None):
+        async def post(self_inner, url, *, json=None, timeout=None, headers=None):
             op = (json or {}).get("operation", "")
 
             class _R:

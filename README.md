@@ -65,6 +65,42 @@ eight simultaneous handlers by default; override `BaseAgent.max_concurrent_reque
 on the subclass to tune the limit. Set it to `1` for handlers that must not
 overlap. Protocol pings are answered even while requests wait for a slot.
 
+## Request Origin
+
+Inside a handler, `current_request()` returns the bus-assigned trace ID,
+session ID, origin, and principal. These values are isolated between concurrent
+handlers and available inside `asyncio.to_thread()`. Outside a handler,
+`current_request()` returns `None` and `current_origin()` returns `"unknown"`.
+Use `origin_is_trusted()` to check whether the current caller can receive
+private content: only `agent` and `operator` origins are trusted.
+
+`BaseAgent.request()`, `request_typed()`, and `StoreClient(agent)` pass along
+the current trace as `parent_trace_id` so a nested call cannot gain trust by
+going through an agent. They authenticate with `KHONLIANG_BUS_TOKEN`, falling
+back to `KHONLIANG_BUS_TOKEN_FILE`. Missing credentials do not prevent routing;
+the bus treats the caller as untrusted.
+
+When posting to `/v1/request` with your own HTTP client, send the same
+credential and trace metadata:
+
+```python
+from khonliang_bus import bus_request_fields, bus_request_headers
+
+response = await http.post(
+    f"{bus_http_base}/v1/request",
+    headers=bus_request_headers(),
+    json={
+        "agent_id": "store-primary",
+        "operation": "artifact_list",
+        "args": {},
+        **bus_request_fields(),
+    },
+)
+```
+
+Do not populate `origin` yourself. The bus determines it from the credential
+and the verified parent trace.
+
 ## Learnings (optional)
 
 Declare `model_map = {"planner": "qwen-32b"}` on your agent to receive learned

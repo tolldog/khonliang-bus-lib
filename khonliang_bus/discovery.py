@@ -19,6 +19,8 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 import websockets
 
+from khonliang_bus.context import bus_request_headers
+
 #: Well-known bus socket. None when there's no resolvable home (unset $HOME in
 #: some containers) — UDS auto-discovery is then skipped and we fall back to TCP.
 try:
@@ -78,18 +80,23 @@ def http_base(bus_url: str) -> str:
     return UDS_HTTP_BASE if uds_path(bus_url) is not None else bus_url.rstrip("/")
 
 
+class _BusTokenAuth(httpx.Auth):
+    def auth_flow(self, request: httpx.Request):
+        if "Authorization" not in request.headers:
+            request.headers.update(bus_request_headers())
+        yield request
+
+
 def async_http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
     path = uds_path(bus_url)
-    if path is None:
-        return httpx.AsyncClient(timeout=timeout)
-    return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=path), timeout=timeout)
+    transport = httpx.AsyncHTTPTransport(uds=path) if path is not None else None
+    return httpx.AsyncClient(transport=transport, timeout=timeout, auth=_BusTokenAuth())
 
 
 def http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.Client:
     path = uds_path(bus_url)
-    if path is None:
-        return httpx.Client(timeout=timeout)
-    return httpx.Client(transport=httpx.HTTPTransport(uds=path), timeout=timeout)
+    transport = httpx.HTTPTransport(uds=path) if path is not None else None
+    return httpx.Client(transport=transport, timeout=timeout, auth=_BusTokenAuth())
 
 
 def ws_url(bus_url: str, path: str) -> str:

@@ -11,13 +11,17 @@ plus a request base URL, and open WebSockets over the matching transport.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 import httpx
 import websockets
+
+from khonliang_bus.context import _TOKEN_FILE_ENV, _read_environment_token, bus_request_headers
 
 #: Well-known bus socket. None when there's no resolvable home (unset $HOME in
 #: some containers) — UDS auto-discovery is then skipped and we fall back to TCP.
@@ -78,18 +82,39 @@ def http_base(bus_url: str) -> str:
     return UDS_HTTP_BASE if uds_path(bus_url) is not None else bus_url.rstrip("/")
 
 
+class _BusTokenAuth(httpx.Auth):
+    def __init__(self) -> None:
+        # Bus clients are created before the agent can dispatch a handler that
+        # launches a child process. Capture and scrub the injected token now.
+        _read_environment_token()
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if "Authorization" not in request.headers:
+            request.headers.update(bus_request_headers())
+        yield request
+
+    async def async_auth_flow(
+        self, request: httpx.Request,
+    ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+        if "Authorization" not in request.headers:
+            if os.environ.get(_TOKEN_FILE_ENV):
+                headers = await asyncio.to_thread(bus_request_headers)
+            else:
+                headers = bus_request_headers()
+            request.headers.update(headers)
+        yield request
+
+
 def async_http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
     path = uds_path(bus_url)
-    if path is None:
-        return httpx.AsyncClient(timeout=timeout)
-    return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=path), timeout=timeout)
+    transport = httpx.AsyncHTTPTransport(uds=path) if path is not None else None
+    return httpx.AsyncClient(transport=transport, timeout=timeout, auth=_BusTokenAuth())
 
 
 def http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.Client:
     path = uds_path(bus_url)
-    if path is None:
-        return httpx.Client(timeout=timeout)
-    return httpx.Client(transport=httpx.HTTPTransport(uds=path), timeout=timeout)
+    transport = httpx.HTTPTransport(uds=path) if path is not None else None
+    return httpx.Client(transport=transport, timeout=timeout, auth=_BusTokenAuth())
 
 
 def ws_url(bus_url: str, path: str) -> str:

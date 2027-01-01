@@ -43,6 +43,14 @@ from khonliang_bus.agent import (
     handler,
 )
 from khonliang_bus.client import BusClient, Message
+from khonliang_bus.context import (
+    RequestContext,
+    bus_request_fields,
+    bus_request_headers,
+    current_origin,
+    current_request,
+    origin_is_trusted,
+)
 from khonliang_bus.docindex import (
     ByteSpan,
     HeadingPath,
@@ -133,6 +141,7 @@ __all__ = [
     "ProviderType",
     "ReasoningLevel",
     "RegistryValue",
+    "RequestContext",
     "RunTier",
     "RuntimeProfile",
     "Skill",
@@ -142,7 +151,12 @@ __all__ = [
     "Welcome",
     "WelcomeEntryPoint",
     "add_version_flag",
+    "bus_request_fields",
+    "bus_request_headers",
+    "current_origin",
+    "current_request",
     "handler",
+    "origin_is_trusted",
     "resolve_version",
     "ArtifactHoldSpec",
     "ArtifactImportRow",

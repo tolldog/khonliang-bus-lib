@@ -20,3 +20,14 @@ def _reset_versioning_cache():
     versioning._reset_cache()
     yield
     versioning._reset_cache()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_bus_origin_credentials(monkeypatch):
+    from khonliang_bus import context
+
+    monkeypatch.delenv("KHONLIANG_BUS_ORIGIN_TOKEN", raising=False)
+    monkeypatch.delenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", raising=False)
+    monkeypatch.setattr(context, "_environment_token", "")
+    monkeypatch.setattr(context, "_file_token", None)
+    monkeypatch.setattr(context, "_warned_files", set())

@@ -311,6 +311,9 @@ def _handle_fields(row: dict[str, Any]) -> dict[str, Any]:
 class StoreClient:
     """Use BaseAgent.request (or a compatible async requester) for Store skills.
 
+    BaseAgent propagates the bus credential and parent trace for these calls.
+    A custom requester posting to the bus must do the same.
+
     One request per call: a lost response can conceal a successful write.
     Do not add retrying write paths without a Store-enforced idempotency key.
     Create and reserve send per-call idempotency keys to guard Bus-level

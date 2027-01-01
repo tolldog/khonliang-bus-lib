@@ -69,16 +69,23 @@ overlap. Protocol pings are answered even while requests wait for a slot.
 
 Inside a handler, `current_request()` returns the bus-assigned trace ID,
 session ID, origin, and principal. These values are isolated between concurrent
-handlers and available inside `asyncio.to_thread()`. Outside a handler,
-`current_request()` returns `None` and `current_origin()` returns `"unknown"`.
-Use `origin_is_trusted()` to check whether the current caller can receive
-private content: only `agent` and `operator` origins are trusted.
+handlers and available inside `asyncio.to_thread()`. `run_in_executor()` and
+raw threads do not copy the context. Use `asyncio.to_thread()` or explicitly
+propagate it with `contextvars.copy_context().run(...)` before checking trust
+or making a nested bus call. Without context, `current_request()` returns
+`None`, `current_origin()` returns `"unknown"`, and `origin_is_trusted()`
+returns `False`. Only `agent` and `operator` origins can receive private content.
 
 `BaseAgent.request()`, `request_typed()`, and `StoreClient(agent)` pass along
 the current trace as `parent_trace_id` so a nested call cannot gain trust by
-going through an agent. They authenticate with `KHONLIANG_BUS_TOKEN`, falling
-back to `KHONLIANG_BUS_TOKEN_FILE`. Missing credentials do not prevent routing;
-the bus treats the caller as untrusted.
+going through an agent. They authenticate with `KHONLIANG_BUS_ORIGIN_TOKEN`,
+falling back to `KHONLIANG_BUS_ORIGIN_TOKEN_FILE`. The injected token is cached
+in process and removed from the environment on first use (when a bus client
+is created or `bus_request_headers()` is called), so subsequently launched
+subprocesses do not inherit it. The file path stays in the environment;
+restrict its permissions to the intended reader. File credentials are cached
+and reloaded when the file changes. Missing credentials do not prevent
+routing; the bus treats the caller as untrusted.
 
 When posting to `/v1/request` with your own HTTP client, send the same
 credential and trace metadata:

@@ -126,7 +126,7 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
 
 async def test_bus_http_base_dials_socket(tmp_path, monkeypatch):
     """unix:// bus: the agent's HTTP requests dial the socket and authenticate."""
-    monkeypatch.setenv("KHONLIANG_BUS_TOKEN", "test-agent")
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-agent")
     sock = tmp_path / "bus.sock"
     seen = []
 
@@ -150,7 +150,7 @@ async def test_bus_http_base_dials_socket(tmp_path, monkeypatch):
 
 async def test_bus_client_http_over_uds(tmp_path, monkeypatch):
     """BusClient's sync HTTP path dials the socket and authenticates too."""
-    monkeypatch.setenv("KHONLIANG_BUS_TOKEN", "test-client")
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-client")
     sock = tmp_path / "bus.sock"
     seen = []
 

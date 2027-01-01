@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -93,15 +95,60 @@ async def test_nested_legacy_dispatch_fails_closed_and_restores_context_on_error
     assert not origin_is_trusted()
 
 
+def test_injected_token_is_removed_from_subprocess_environment(monkeypatch):
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-injected")
+    assert bus_request_headers() == {"Authorization": "Bearer test-injected"}
+    assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in os.environ
+    assert bus_request_headers() == {"Authorization": "Bearer test-injected"}
+
+
+def test_file_token_is_cached_and_reloaded_at_new_mtime(tmp_path, monkeypatch):
+    token_file = tmp_path / "test-token"
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(token_file))
+    token_file.write_text("test-original\n", encoding="ascii")
+    reads = 0
+    read_text = Path.read_text
+
+    def counted_read(path, *args, **kwargs):
+        nonlocal reads
+        if path == token_file:
+            reads += 1
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted_read)
+    for _ in range(2):
+        assert bus_request_headers() == {"Authorization": "Bearer test-original"}
+    assert reads == 1
+    assert os.environ["KHONLIANG_BUS_ORIGIN_TOKEN_FILE"] == str(token_file)
+
+    old_stat = token_file.stat()
+    token_file.write_text("test-rotated\n", encoding="ascii")
+    os.utime(token_file, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 2_000_000_000))
+    assert bus_request_headers() == {"Authorization": "Bearer test-rotated"}
+    assert reads == 2
+
+
+def test_unreadable_token_file_warns_once_and_recovers(tmp_path, monkeypatch, caplog):
+    token_file = tmp_path / "not-yet-readable"
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(token_file))
+    for _ in range(2):
+        assert bus_request_headers() == {}
+    assert [r.getMessage() for r in caplog.records if r.name == "khonliang_bus.context"] == [
+        f"Unable to read bus origin token file {str(token_file)!r}",
+    ]
+    token_file.write_text("test-recovered\n", encoding="ascii")
+    assert bus_request_headers() == {"Authorization": "Bearer test-recovered"}
+
+
 @pytest.mark.parametrize("credential", ["env", "file", None])
 async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_path, credential):
-    monkeypatch.delenv("KHONLIANG_BUS_TOKEN", raising=False)
     token_file = tmp_path / "test-token"
+    token_file.write_text("test-file\n", encoding="ascii")
     monkeypatch.setenv("KHONLIANG_BUS_TOKEN_FILE", str(token_file))
     if credential:
-        token_file.write_text("test-file\n", encoding="ascii")
+        monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(token_file))
     if credential == "env":
-        monkeypatch.setenv("KHONLIANG_BUS_TOKEN", "test-env")
+        monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-env")
     expected_auth = None if credential is None else f"Bearer test-{credential}"
     seen = []
 
@@ -115,22 +162,28 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
             })
         return httpx.Response(200, json={"result": {"artifacts": []}})
 
+    async_client = httpx.AsyncClient
+
     class Agent(BaseAgent):
         @handler("forward")
         async def forward(self, args):
             await self.request(agent_type="downstream", operation="ping")
             await self.request_typed("downstream", "lookup")
             await StoreClient(self).artifact_list()
-            await self._http.post(
-                f"{self.bus_http_base}/v1/request",
-                headers=bus_request_headers(),
-                json={"operation": "raw", **bus_request_fields()},
-            )
+            async with async_client(transport=httpx.MockTransport(respond)) as raw_http:
+                await raw_http.post(
+                    f"{self.bus_http_base}/v1/request",
+                    headers=bus_request_headers(),
+                    json={"operation": "raw", **bus_request_fields()},
+                )
 
+    def mock_client(*, transport=None, **kwargs):
+        return async_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", mock_client)
     agent = Agent("forwarder", "http://bus.invalid")
-    await agent._http.aclose()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        agent._http = http
+    assert "KHONLIANG_BUS_ORIGIN_TOKEN" not in os.environ
+    async with agent._http:
         await agent._dispatch_request({
             "operation": "forward", "trace_id": "parent", "origin": "mcp",
         })

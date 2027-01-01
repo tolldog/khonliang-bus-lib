@@ -50,7 +50,6 @@ from khonliang_bus.context import (
     RequestContext,
     _request_context,
     bus_request_fields,
-    bus_request_headers,
 )
 from khonliang_bus.discovery import async_http_client, discover_bus, http_base, http_client
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
@@ -1782,7 +1781,6 @@ class BaseAgent:
         r = await self._http.post(
             f"{self.bus_http_base}/v1/request",
             json=payload,
-            headers=bus_request_headers(),
             timeout=http_timeout,
         )
         return r.json()

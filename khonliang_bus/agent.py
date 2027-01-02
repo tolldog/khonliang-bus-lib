@@ -49,6 +49,7 @@ from khonliang_bus.auth import TOKEN_ENV, TOKEN_FILE_ENV, lifecycle_headers
 from khonliang_bus.connector import DEFAULT_MAX_CONCURRENT_REQUESTS, BusConnector
 from khonliang_bus.context import _request_scope, bus_request_fields
 from khonliang_bus.discovery import async_http_client, discover_bus, http_base, http_client
+from khonliang_bus.edge import EdgeAuthError, EdgeConfig, _edge_config
 from khonliang_bus.launch import capture_launch_info, capture_launch_spec
 from khonliang_bus.registry import (
     ExecutionProfile,
@@ -517,6 +518,8 @@ class BaseAgent:
         agent_id: str,
         bus_url: str,
         config_path: str = "",
+        *,
+        edge: EdgeConfig | None = None,
     ):
         self.agent_id = agent_id
         self.bus_url = bus_url.rstrip("/")
@@ -531,7 +534,8 @@ class BaseAgent:
         self.config_path = config_path
         self.model_map = dict(getattr(self, "model_map", None) or {})
         self.learnings: dict[str, list[dict]] = {}
-        self._http = async_http_client(self.bus_url, 30.0)
+        self._edge = _edge_config(edge)
+        self._http = async_http_client(self.bus_url, 30.0, edge=self._edge)
         self._connector: BusConnector | None = None
         self._handlers: dict[str, Callable] = {}
         self._started_at: float = time.monotonic()
@@ -1331,6 +1335,7 @@ class BaseAgent:
             max_concurrent_requests=self.max_concurrent_requests,
             on_registered=self.apply_register_learnings,
             on_learning_update=self._on_learning_update,
+            edge=self._edge,
         )
 
         # Capture launch metadata at startup. ``launch_spec`` carries the
@@ -1677,9 +1682,7 @@ class BaseAgent:
 
     def _do_install(self, auth_headers: Mapping[str, str] | None = None) -> None:
         """Synchronous install — called from from_cli when command is 'install'."""
-        if auth_headers is None:
-            auth_headers = lifecycle_headers(self.bus_url)
-        with http_client(self.bus_url, 10.0, lifecycle=True) as client:
+        with http_client(self.bus_url, 10.0, lifecycle=True, edge=self._edge) as client:
             r = client.post(f"{self.bus_http_base}/v1/install", headers=auth_headers, json={
                 "agent_type": self.agent_type,
                 "id": self.agent_id,
@@ -1696,9 +1699,7 @@ class BaseAgent:
 
     def _do_uninstall(self, auth_headers: Mapping[str, str] | None = None) -> None:
         """Synchronous uninstall."""
-        if auth_headers is None:
-            auth_headers = lifecycle_headers(self.bus_url)
-        with http_client(self.bus_url, 10.0, lifecycle=True) as client:
+        with http_client(self.bus_url, 10.0, lifecycle=True, edge=self._edge) as client:
             r = client.request(
                 "DELETE",
                 f"{self.bus_http_base}/v1/install/{self.agent_id}",
@@ -1954,6 +1955,8 @@ class BaseAgent:
                 args={"skill_names": [operation], "aspect": "schema"},
                 timeout=timeout,
             )
+        except EdgeAuthError:
+            raise
         except Exception as exc:
             logger.warning(
                 "request_typed: schema fetch failed for %s.%s: %s — "
@@ -2073,6 +2076,8 @@ class BaseAgent:
         agent_id: str = "",
         bus_url: str = "",
         config_path: str = "",
+        *,
+        edge: EdgeConfig | None = None,
     ) -> "BaseAgent":
         """Wrap an existing FastMCP server's tools as bus handlers.
 
@@ -2136,4 +2141,5 @@ class BaseAgent:
             agent_id=agent_id or f"{agent_type}-primary",
             bus_url=bus_url,
             config_path=config_path,
+            edge=edge,
         )

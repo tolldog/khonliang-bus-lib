@@ -112,14 +112,15 @@ def _warn_unreadable_file(path: str) -> None:
         logger.warning("Unable to read bus origin token file %r", path)
 
 
-def _read_file_token(path: str) -> str:
+def _read_file_token(path: str, *, warn_unreadable_file: bool) -> str:
     global _file_token
     with _token_lock:
         try:
             stat = os.stat(path)
         except OSError:
             _file_token = None
-            _warn_unreadable_file(path)
+            if warn_unreadable_file:
+                _warn_unreadable_file(path)
             return ""
         # Detect rewrites and atomic replacements, including chmod changes.
         key = (path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
@@ -128,8 +129,10 @@ def _read_file_token(path: str) -> str:
         try:
             token = Path(path).read_text(encoding="ascii").strip()
         except (OSError, UnicodeError):
-            _warn_unreadable_file(path)
-            token = ""
+            _file_token = None
+            if warn_unreadable_file:
+                _warn_unreadable_file(path)
+            return ""
         _file_token = (key, token)
         return token
 
@@ -140,14 +143,18 @@ def _origin_credentials_suppressed() -> bool:
     return request is not None and request.transport != "ws"
 
 
-def bus_request_headers() -> dict[str, str]:
-    """Return the bus bearer header, except during untrusted direct dispatch."""
+def _bus_request_headers(*, warn_unreadable_file: bool) -> dict[str, str]:
     if _origin_credentials_suppressed():
         return {}
     token = _read_environment_token()
     if not token and (path := os.environ.get(_TOKEN_FILE_ENV)):
-        token = _read_file_token(path)
+        token = _read_file_token(path, warn_unreadable_file=warn_unreadable_file)
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def bus_request_headers() -> dict[str, str]:
+    """Return the bus bearer header, except during untrusted direct dispatch."""
+    return _bus_request_headers(warn_unreadable_file=True)
 
 
 def bus_request_fields() -> dict[str, str]:

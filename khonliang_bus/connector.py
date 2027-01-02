@@ -22,6 +22,7 @@ import websockets
 
 from khonliang_bus.context import _request_scope
 from khonliang_bus.discovery import ws_connect, ws_url
+from khonliang_bus.edge import EdgeAuthError, EdgeConfig, _edge_config
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +59,12 @@ class BusConnector:
         max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
         on_registered: Callable[[dict], Any] | None = None,
         on_learning_update: Callable[[dict], Any] | None = None,
+        edge: EdgeConfig | None = None,
     ):
         if max_concurrent_requests < 1:
             raise ValueError("max_concurrent_requests must be at least 1")
         self.bus_url = bus_url.rstrip("/")
+        self._edge = _edge_config(edge)
         self.agent_id = agent_id
         self._on_request = on_request
         self._on_registered = on_registered
@@ -177,7 +180,9 @@ class BusConnector:
 
         ws_url = self._ws_url("/v1/agent")
         try:
-            self._ws = await ws_connect(self.bus_url, "/v1/agent")
+            self._ws = await ws_connect(self.bus_url, "/v1/agent", edge=self._edge)
+        except EdgeAuthError:
+            raise
         except Exception as e:
             raise RuntimeError(
                 f"Agent {self.agent_id} failed to connect to bus at "
@@ -189,7 +194,7 @@ class BusConnector:
         if resp.get("type") != "registered":
             await self._ws.close()
             raise RuntimeError(
-                f"Agent {self.agent_id} registration rejected by bus: {resp}"
+                f"Agent {self.agent_id} registration rejected by bus"
             )
 
         self._registered = True
@@ -265,7 +270,7 @@ class BusConnector:
             new_ws = None
             resp = None
             try:
-                new_ws = await ws_connect(self.bus_url, "/v1/agent")
+                new_ws = await ws_connect(self.bus_url, "/v1/agent", edge=self._edge)
                 if self._registration_payload:
                     # ``allow_nan=False`` — same strict-encoding rationale as
                     # the initial register call. On the reconnect path we
@@ -292,7 +297,7 @@ class BusConnector:
                     resp = json.loads(await new_ws.recv())
                     if resp.get("type") != "registered":
                         raise RuntimeError(
-                            f"Agent {self.agent_id} re-registration rejected: {resp!r}"
+                            f"Agent {self.agent_id} re-registration rejected by bus"
                         )
                 if not self._running:
                     break

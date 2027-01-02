@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 
 from khonliang_bus.docindex import HeadingPath, HeadingSegment, QuoteAnchor, QuoteAnchorWire
+from khonliang_bus.edge import EdgeAuthError
 
 
 class StoreError(Exception):
@@ -311,8 +312,9 @@ def _handle_fields(row: dict[str, Any]) -> dict[str, Any]:
 class StoreClient:
     """Use BaseAgent.request (or a compatible async requester) for Store skills.
 
-    BaseAgent propagates the bus credential and parent trace for these calls.
-    A custom requester posting to the bus must do the same.
+    Pass a BaseAgent configured with ``edge=`` to select Store's bus credential
+    and preserve parent trace. A custom requester must use the same authenticated
+    bus route and must not retry a rejected request with another credential.
 
     One request per call: a lost response can conceal a successful write.
     Do not add retrying write paths without a Store-enforced idempotency key.
@@ -333,6 +335,8 @@ class StoreClient:
                 agent_id="store-primary", operation=operation, args=args,
                 timeout=self._timeout, response_mode="raw",
             )
+        except EdgeAuthError:
+            raise StoreUnavailable(f"{operation}: Store bus authorization failed") from None
         except (httpx.HTTPError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise StoreUnavailable(f"{operation}: no confirmed Store response ({type(exc).__name__})") from exc
         if not isinstance(wire, dict):

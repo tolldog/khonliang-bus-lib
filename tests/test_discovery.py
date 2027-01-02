@@ -90,12 +90,14 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
     """No --bus: agent discovers the live socket, registers over WS and
     completes an HTTP round-trip, both through the UDS."""
     monkeypatch.delenv("KHONLIANG_BUS_URL", raising=False)
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-agent")
     sock = tmp_path / "bus.sock"
     monkeypatch.setattr(SOCK_ATTR, sock)
     registered: list[dict] = []
 
     async def ws_handler(conn):
         assert conn.request.path == "/v1/agent"
+        assert conn.request.headers["Authorization"] == "Bearer test-agent"
         registered.append(json.loads(await conn.recv()))
         await conn.send(json.dumps({"type": "registered"}))
         await conn.wait_closed()

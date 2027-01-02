@@ -129,8 +129,10 @@ synchronous callable accepting an `EdgeRequest` (`bus_url`, `method`, `path`,
 `audience`), returning a bare bearer token or `None`. `method` is `GET` for
 a WebSocket upgrade. Choose credentials by the approved endpoint, route and
 audience, not by untrusted request data. File-based providers reload on each
-request and WebSocket handshake. Use permission-restricted files mounted by
-the service manager, not tokens embedded in URLs, command lines, or config.
+request and WebSocket handshake. Use permission-restricted regular files
+mounted by the service manager, not tokens embedded in URLs, command lines,
+or config. The file provider accepts `0600` and `0640` files up to 4 KiB, but
+rejects group-writable files or files that grant any permissions to others.
 Use HTTPS for remote bus traffic; `unix://` keeps traffic on a local socket.
 
 A configured provider never falls back to another credential or sends an
@@ -143,11 +145,14 @@ Without an explicit provider, existing callers still use
 `KHONLIANG_BUS_ORIGIN_TOKEN`, then `KHONLIANG_BUS_ORIGIN_TOKEN_FILE` for bus
 routes; they never use lifecycle credentials for those routes. The injected
 origin token is cached in-process and scrubbed from the environment on first
-use; the origin token file is reloaded on replacement. For existing app
-entrypoints set `KHONLIANG_EDGE_MODE=warn` to log a missing implicit
-credential, then `KHONLIANG_EDGE_MODE=enforce` to reject before dialing.
-The default `off` preserves credential-less compatibility on unenforced
-routes; none of these modes bypass server enforcement. Direct callbacks
+use; the origin token file is reloaded on replacement. The default
+`KHONLIANG_EDGE_MODE=warn` logs a missing implicit credential once per process
+and route class, and permits the request if no credential file was configured.
+If `KHONLIANG_BUS_ORIGIN_TOKEN_FILE` was set but cannot be read, `warn` and
+`enforce` reject before dialing; `off` restores legacy behavior (warn about
+the file and send no header). Set `KHONLIANG_EDGE_MODE=enforce` to require a
+credential for all requests. None of these modes bypass server enforcement.
+Direct callbacks
 never borrow the agent's bus credential and cannot make anonymous calls
 with a configured provider or in enforce mode.
 

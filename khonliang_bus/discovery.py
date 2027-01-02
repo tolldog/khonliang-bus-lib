@@ -145,11 +145,14 @@ def ws_url(bus_url: str, path: str) -> str:
 
 
 def ws_connect(bus_url: str, path: str):
-    """``websockets`` connect for ``path`` over the address's transport.
+    """Open a bus WebSocket using the same origin credential as HTTP.
 
     Returns the awaitable / async-context-manager from ``websockets``.
     """
+    uri = ws_url(bus_url, path)
     sock = uds_path(bus_url)
+    headers = bus_request_headers()
+    options = {"additional_headers": headers} if headers else {}
     if sock is None:
-        return websockets.connect(ws_url(bus_url, path))
-    return websockets.unix_connect(sock, uri=ws_url(bus_url, path))
+        return websockets.connect(uri, **options)
+    return websockets.unix_connect(sock, uri=uri, **options)

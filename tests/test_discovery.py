@@ -11,10 +11,11 @@ import json
 import socket
 
 import pytest
-from websockets.asyncio.server import unix_serve
+from websockets.asyncio.server import serve, unix_serve
 
 from khonliang_bus import BaseAgent
 from khonliang_bus.client import BusClient
+from khonliang_bus.connector import BusConnector
 from khonliang_bus.discovery import discover_bus, ws_url
 
 SOCK_ATTR = "khonliang_bus.discovery.BUS_SOCK_PATH"
@@ -90,12 +91,14 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
     """No --bus: agent discovers the live socket, registers over WS and
     completes an HTTP round-trip, both through the UDS."""
     monkeypatch.delenv("KHONLIANG_BUS_URL", raising=False)
+    monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-agent")
     sock = tmp_path / "bus.sock"
     monkeypatch.setattr(SOCK_ATTR, sock)
     registered: list[dict] = []
 
     async def ws_handler(conn):
         assert conn.request.path == "/v1/agent"
+        assert conn.request.headers["Authorization"] == "Bearer test-agent"
         registered.append(json.loads(await conn.recv()))
         await conn.send(json.dumps({"type": "registered"}))
         await conn.wait_closed()
@@ -113,8 +116,6 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
             assert r.status_code == 200
             assert "installed_agents" in r.json()
 
-            from khonliang_bus.connector import BusConnector
-
             conn = BusConnector(bus_url=agent.bus_url, agent_id=agent.agent_id)
             await conn.connect_and_register(agent_type="base", version="0", pid=1, skills=[])
             assert conn.connected
@@ -122,6 +123,53 @@ async def test_agent_connects_over_uds_without_bus_arg(monkeypatch, tmp_path):
             await conn.disconnect()
         finally:
             await agent._http.aclose()
+
+
+@pytest.mark.parametrize("source", ["env", "file"])
+async def test_connector_authenticates_tcp_initial_connection_and_reconnect(monkeypatch, tmp_path, source):
+    if source == "env":
+        monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN", "test-agent")
+    else:
+        path = tmp_path / "origin-test-token"
+        path.write_text("test-agent\n")
+        monkeypatch.setenv("KHONLIANG_BUS_ORIGIN_TOKEN_FILE", str(path))
+
+    seen = asyncio.Queue()
+    disconnect_first = asyncio.Event()
+
+    first_connection = True
+
+    async def handler(conn):
+        nonlocal first_connection
+        first, first_connection = first_connection, False
+        assert conn.request.path == "/v1/agent"
+        payload = json.loads(await conn.recv())
+        await conn.send(json.dumps({"type": "registered"}))
+        seen.put_nowait((conn.request.headers.get("Authorization"), payload["id"]))
+        if first:
+            await disconnect_first.wait()
+            await conn.close()
+        else:
+            await conn.wait_closed()
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        connector = BusConnector(f"http://127.0.0.1:{port}", "test-agent", reconnect_delay=0.01)
+        receive_loop = None
+        try:
+            await asyncio.wait_for(
+                connector.connect_and_register(agent_type="test", version="1", pid=1, skills=[]),
+                timeout=2,
+            )
+            receive_loop = asyncio.create_task(connector.run())
+            assert await asyncio.wait_for(seen.get(), timeout=2) == ("Bearer test-agent", "test-agent")
+            disconnect_first.set()
+            assert await asyncio.wait_for(seen.get(), timeout=2) == ("Bearer test-agent", "test-agent")
+        finally:
+            disconnect_first.set()
+            await connector.disconnect()
+            if receive_loop is not None:
+                await asyncio.wait_for(receive_loop, timeout=2)
 
 
 async def test_bus_http_base_dials_socket(tmp_path, monkeypatch):

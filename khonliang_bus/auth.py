@@ -13,7 +13,7 @@ identical to khonliang-bus ``bus/auth.py``:
 As in the bus's MCP adapter, the default file belongs to the local bus, so it
 is sent only to a local bus (``unix://`` or a loopback host); an explicitly
 chosen file is sent to whatever bus the caller targets. No readable token
-means no header, which every non-lifecycle route still accepts.
+means no lifecycle header. Non-lifecycle routes use separate origin credentials.
 """
 
 from __future__ import annotations

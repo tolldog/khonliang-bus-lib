@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Sequence
 import websockets
 
 from khonliang_bus.discovery import http_base, http_client, ws_connect, ws_url
+from khonliang_bus.edge import EdgeAuthError, EdgeConfig, _edge_config
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,8 @@ class BusClient:
         metadata: dict[str, str] | None = None,
         register: bool = True,
         timeout: float = 30.0,
+        *,
+        edge: EdgeConfig | None = None,
     ) -> None:
         if not base_url or not subscriber_id:
             raise ValueError("base_url and subscriber_id required")
@@ -64,15 +67,17 @@ class BusClient:
         self.subscriber_id = subscriber_id
         self.topics = list(topics or [])
         self.metadata = dict(metadata or {})
-        self._http = http_client(self.base_url, timeout)
+        self._edge = _edge_config(edge)
+        self._http = http_client(self.base_url, timeout, edge=self._edge)
 
         if register:
             try:
                 self.register(self.topics, self.metadata)
+            except EdgeAuthError:
+                self._http.close()
+                raise
             except Exception as exc:
-                logger.warning(
-                    "Auto-register failed for %s: %s", subscriber_id, exc
-                )
+                logger.warning("Auto-register failed for %s: %s", subscriber_id, type(exc).__name__)
 
     # ----- lifecycle -----
 
@@ -173,7 +178,7 @@ class BusClient:
         delay = reconnect_delay
         while True:
             try:
-                async with ws_connect(self.base_url, "/v1/subscribe") as ws:
+                async with ws_connect(self.base_url, "/v1/subscribe", edge=self._edge) as ws:
                     await ws.send(
                         json.dumps({
                             "subscriber_id": self.subscriber_id,
@@ -186,7 +191,7 @@ class BusClient:
                         async for raw in ws:
                             data = json.loads(raw)
                             if data.get("type") == "error":
-                                raise RuntimeError(data.get("error", "unknown"))
+                                raise RuntimeError("bus subscription rejected")
                             yield Message.from_wire(data)
                     except websockets.ConnectionClosedOK:
                         return  # clean close, don't reconnect
@@ -209,7 +214,7 @@ class BusClient:
     def _post(self, path: str, body: dict) -> dict:
         resp = self._http.post(f"{self._bus_http}{path}", json=body)
         if resp.status_code >= 400:
-            raise RuntimeError(f"{path}: {resp.text}")
+            raise RuntimeError(f"{path}: bus returned HTTP {resp.status_code}")
         if resp.headers.get("content-type", "").startswith("application/json"):
             return resp.json()
         return {}

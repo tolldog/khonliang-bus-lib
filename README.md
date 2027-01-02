@@ -84,35 +84,72 @@ threads bypass it unless you explicitly propagate the context.
 
 `BaseAgent.request()`, `request_typed()`, and `StoreClient(agent)` pass along
 the current trace as `parent_trace_id` so a nested call cannot gain trust by
-going through an agent. They authenticate with `KHONLIANG_BUS_ORIGIN_TOKEN`,
-falling back to `KHONLIANG_BUS_ORIGIN_TOKEN_FILE`. The injected token is cached
-in process and removed from the environment on first use (when a bus client
-is created or `bus_request_headers()` is called), so subsequently launched
-subprocesses do not inherit it. The file path stays in the environment;
-restrict its permissions to the intended reader. File credentials are cached
-and reloaded when the file changes. Missing credentials do not prevent
-routing; the bus treats the caller as untrusted.
+going through an agent. Do not populate `origin` yourself. The bus determines
+it from the credential and the verified parent trace.
 
-When posting to `/v1/request` with your own HTTP client, send the same
-credential and trace metadata:
+## Authenticated edge transports
+
+Use the SDK's HTTP factories for direct requests, including readiness. The
+same `edge=` configuration also works with `BusClient`, `BaseAgent`,
+`BusConnector`, and `ws_connect`; `StoreClient(agent)` uses its agent's edge.
+Pass relative request paths to the factories' clients:
 
 ```python
-from khonliang_bus import bus_request_fields, bus_request_headers
+from khonliang_bus import bus_request_fields
+from khonliang_bus.discovery import async_http_client, http_client
+from khonliang_bus.edge import EdgeConfig, file_credential_provider
 
-response = await http.post(
-    f"{bus_http_base}/v1/request",
-    headers=bus_request_headers(),
-    json={
-        "agent_id": "store-primary",
-        "operation": "artifact_list",
-        "args": {},
-        **bus_request_fields(),
-    },
+edge = EdgeConfig(
+    credential_provider=file_credential_provider(origin_credential_path),
+    mode="enforce",
 )
+
+with http_client(bus_url, timeout=5, edge=edge) as http:
+    http.get("/v1/health").raise_for_status()
+
+async with async_http_client(bus_url, timeout=35, edge=edge) as http:
+    response = await http.post(
+        "/v1/request",
+        json={
+            "agent_id": "store-primary",
+            "operation": "artifact_list",
+            "args": {},
+            **bus_request_fields(),
+        },
+    )
+    response.raise_for_status()
 ```
 
-Do not populate `origin` yourself. The bus determines it from the credential
-and the verified parent trace.
+`GET /v1/health` uses the caller's bus credential, **not** the lifecycle
+credential. Don't use the public root URL as a readiness check. Use separate
+lifecycle clients (`lifecycle=True`) and a provider scoped to that audience
+(`file_credential_provider(lifecycle_credential_path, audience="lifecycle")`)
+for install, removal, start, stop, and restart. The provider can also be a
+synchronous callable accepting an `EdgeRequest` (`bus_url`, `method`, `path`,
+`audience`), returning a bare bearer token or `None`. `method` is `GET` for
+a WebSocket upgrade. Choose credentials by the approved endpoint, route and
+audience, not by untrusted request data. File-based providers reload on each
+request and WebSocket handshake. Use permission-restricted files mounted by
+the service manager, not tokens embedded in URLs, command lines, or config.
+Use HTTPS for remote bus traffic; `unix://` keeps traffic on a local socket.
+
+A configured provider never falls back to another credential or sends an
+anonymous request if its credential is unavailable. HTTP/WS rejections for
+invalid or wrong-purpose credentials raise `EdgeAuthError` with an HTTP
+`status_code` where available. These clients do not follow redirects or use
+ambient proxies. Do not replace their HTTPX authentication or event hooks.
+
+Without an explicit provider, existing callers still use
+`KHONLIANG_BUS_ORIGIN_TOKEN`, then `KHONLIANG_BUS_ORIGIN_TOKEN_FILE` for bus
+routes; they never use lifecycle credentials for those routes. The injected
+origin token is cached in-process and scrubbed from the environment on first
+use; the origin token file is reloaded on replacement. For existing app
+entrypoints set `KHONLIANG_EDGE_MODE=warn` to log a missing implicit
+credential, then `KHONLIANG_EDGE_MODE=enforce` to reject before dialing.
+The default `off` preserves credential-less compatibility on unenforced
+routes; none of these modes bypass server enforcement. Direct callbacks
+never borrow the agent's bus credential and cannot make anonymous calls
+with a configured provider or in enforce mode.
 
 ## Learnings (optional)
 
@@ -240,12 +277,11 @@ bug_khonliang-bus_bd5d7d30). They use `--token-file <path>`, then
 `~/.khonliang/bus.token`. Request-origin credentials (`KHONLIANG_BUS_ORIGIN_TOKEN`
 and `KHONLIANG_BUS_ORIGIN_TOKEN_FILE`) are separate and are never sent on these
 routes. The default lifecycle token file is used only for a local bus
-(`unix://` or a loopback host). With no readable token no header is sent; a
-bus that enforces the token then answers `401`. An explicitly chosen file that
-is missing, empty or malformed is an error. Run `install` as the bus's service
-user, or give it a `0600` copy of the token through the env var. The token is
-sent in clear over `http://`; for a remote bus use `https://` or a private,
-encrypted network.
+(`unix://` or a loopback host). In compatibility mode, with no readable
+default token, the bus may reject the request with `401`. An explicitly chosen
+file that is missing, empty or malformed is always an error. Run `install` as
+the bus's service user or provide a `0600` credential file. For a remote bus
+use `https://`.
 
 Keep these in the app repo or local environment:
 

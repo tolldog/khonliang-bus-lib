@@ -20,6 +20,7 @@ from khonliang_bus import (
 )
 from khonliang_bus.connector import BusConnector
 from khonliang_bus.context import _request_scope
+from khonliang_bus.edge import EdgeAuthError
 
 
 async def _dispatch_websocket(agent, msg):
@@ -242,11 +243,18 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
             await self.request(agent_type="downstream", operation="ping")
             await self.request_typed("downstream", "lookup")
             await StoreClient(self).artifact_list()
-            await self._http.post(
-                f"{self.bus_http_base}/v1/request",
-                headers={"Authorization": "Bearer test-explicit"},
-                json={"operation": "explicit", **bus_request_fields()},
-            )
+            async def explicit_call():
+                await self._http.post(
+                    f"{self.bus_http_base}/v1/request",
+                    headers={"Authorization": "Bearer test-explicit"},
+                    json={"operation": "explicit", **bus_request_fields()},
+                )
+
+            if transport == "http":
+                with pytest.raises(EdgeAuthError, match="not available to direct dispatch"):
+                    await explicit_call()
+            else:
+                await explicit_call()
             async with async_client(transport=httpx.MockTransport(respond)) as raw_http:
                 await raw_http.post(
                     f"{self.bus_http_base}/v1/request",
@@ -268,9 +276,10 @@ async def test_outbound_requests_propagate_token_and_parent(monkeypatch, tmp_pat
             await agent._dispatch_request(frame)
         await agent.request(agent_type="downstream", operation="outside")
 
-    assert [body["operation"] for body, _ in seen] == [
-        "ping", "help", "lookup", "artifact_list", "explicit", "raw", "outside",
-    ]
+    expected_operations = ["ping", "help", "lookup", "artifact_list"]
+    if transport == "ws":
+        expected_operations.append("explicit")
+    assert [body["operation"] for body, _ in seen] == expected_operations + ["raw", "outside"]
     for body, auth in seen[:-1]:
         assert body["parent_trace_id"] == "parent"
         assert "origin" not in body

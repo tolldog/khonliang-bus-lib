@@ -12,6 +12,7 @@ plus a request base URL, and open WebSockets over the matching transport.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import socket
 from collections.abc import AsyncGenerator, Generator
@@ -21,11 +22,9 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 import websockets
 
-from khonliang_bus.context import (
-    _TOKEN_FILE_ENV,
-    _origin_credentials_suppressed,
-    _read_environment_token,
-    bus_request_headers,
+from khonliang_bus.context import _TOKEN_FILE_ENV, _read_environment_token
+from khonliang_bus.edge import (
+    EdgeAuthError, EdgeConfig, EdgeRequest, _edge_config, _edge_headers, _validate_bus_url,
 )
 
 #: Well-known bus socket. None when there's no resolvable home (unset $HOME in
@@ -84,56 +83,107 @@ def uds_path(bus_url: str) -> str | None:
 
 def http_base(bus_url: str) -> str:
     """Base URL to prefix request paths with (dummy host for UDS)."""
+    _validate_bus_url(bus_url)
     return UDS_HTTP_BASE if uds_path(bus_url) is not None else bus_url.rstrip("/")
 
 
 class _BusTokenAuth(httpx.Auth):
-    def __init__(self) -> None:
-        # Bus clients are created before the agent can dispatch a handler that
-        # launches a child process. Capture and scrub the injected token now.
-        _read_environment_token()
+    def __init__(self, bus_url: str, edge: EdgeConfig | None, lifecycle: bool) -> None:
+        self.bus_url = bus_url
+        self.base = httpx.URL(http_base(bus_url))
+        self.edge = _edge_config(edge)
+        self.audience = "lifecycle" if lifecycle else "bus"
+        if not lifecycle:
+            # Scrub the injected origin token before any children launch.
+            _read_environment_token()
 
-    @staticmethod
-    def _needs_token(request: httpx.Request) -> bool:
-        """Strip Authorization when credentials are suppressed; otherwise fill it if absent."""
-        if _origin_credentials_suppressed():
+    def _apply(self, request: httpx.Request) -> None:
+        authorization = request.headers.pop("Authorization", None)
+        target = request.url
+        if (target.scheme, target.host, target.port) != (
+            self.base.scheme, self.base.host, self.base.port
+        ) or target.userinfo:
+            raise EdgeAuthError("HTTP request does not target the configured bus")
+        request.headers.update(_edge_headers(
+            self.edge, EdgeRequest(self.bus_url, request.method, target.path, self.audience),
+            authorization, url=str(target),
+        ))
+        request.extensions["khonliang_edge_checked"] = self
+
+    def check_applied(self, request: httpx.Request) -> None:
+        if request.extensions.pop("khonliang_edge_checked", None) is not self:
             request.headers.pop("Authorization", None)
-            return False
-        return "Authorization" not in request.headers
+            raise EdgeAuthError("bus HTTP authentication must not be bypassed")
+
+    async def async_check_applied(self, request: httpx.Request) -> None:
+        self.check_applied(request)
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
-        if self._needs_token(request):
-            request.headers.update(bus_request_headers())
-        yield request
+        self._apply(request)
+        try:
+            yield request
+        finally:
+            request.headers.pop("Authorization", None)
 
     async def async_auth_flow(
         self, request: httpx.Request,
     ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-        if self._needs_token(request):
-            if os.environ.get(_TOKEN_FILE_ENV):
-                headers = await asyncio.to_thread(bus_request_headers)
-            else:
-                headers = bus_request_headers()
-            request.headers.update(headers)
-        yield request
+        if self.edge.credential_provider is not None or os.environ.get(_TOKEN_FILE_ENV):
+            await asyncio.to_thread(self._apply, request)
+        else:
+            self._apply(request)
+        try:
+            yield request
+        finally:
+            request.headers.pop("Authorization", None)
 
 
-def async_http_client(bus_url: str, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
+def _edge_response_error(response: httpx.Response) -> str | None:
+    if response.has_redirect_location:
+        return "bus HTTP redirects are not allowed"
+    if response.status_code in (401, 403):
+        return f"bus HTTP authorization rejected (HTTP {response.status_code})"
+    return None
+
+
+def _check_response(response: httpx.Response) -> None:
+    if error := _edge_response_error(response):
+        response.close()
+        raise EdgeAuthError(error, status_code=response.status_code)
+
+
+async def _async_check_response(response: httpx.Response) -> None:
+    if error := _edge_response_error(response):
+        await response.aclose()
+        raise EdgeAuthError(error, status_code=response.status_code)
+
+
+def async_http_client(
+    bus_url: str, timeout: float | httpx.Timeout,
+    *, edge: EdgeConfig | None = None, lifecycle: bool = False,
+) -> httpx.AsyncClient:
+    """Create an authenticated async client pinned to a single bus endpoint."""
+    auth = _BusTokenAuth(bus_url, edge, lifecycle)
     path = uds_path(bus_url)
-    transport = httpx.AsyncHTTPTransport(uds=path) if path is not None else None
-    return httpx.AsyncClient(transport=transport, timeout=timeout, auth=_BusTokenAuth())
+    transport = httpx.AsyncHTTPTransport(uds=path, trust_env=False) if path is not None else None
+    return httpx.AsyncClient(
+        base_url=auth.base, transport=transport, timeout=timeout, auth=auth, trust_env=False,
+        event_hooks={"request": [auth.async_check_applied], "response": [_async_check_response]},
+    )
 
 
 def http_client(
-    bus_url: str, timeout: float | httpx.Timeout, *, lifecycle: bool = False,
+    bus_url: str, timeout: float | httpx.Timeout,
+    *, edge: EdgeConfig | None = None, lifecycle: bool = False,
 ) -> httpx.Client:
+    """Create an authenticated synchronous client pinned to a single bus endpoint."""
+    auth = _BusTokenAuth(bus_url, edge, lifecycle)
     path = uds_path(bus_url)
-    transport = httpx.HTTPTransport(uds=path) if path is not None else None
-    if lifecycle:
-        # The caller supplies only lifecycle credentials. Do not fall back
-        # to the origin token or send the lifecycle token to a proxy.
-        return httpx.Client(transport=transport, timeout=timeout, trust_env=False)
-    return httpx.Client(transport=transport, timeout=timeout, auth=_BusTokenAuth())
+    transport = httpx.HTTPTransport(uds=path, trust_env=False) if path is not None else None
+    return httpx.Client(
+        base_url=auth.base, transport=transport, timeout=timeout, auth=auth, trust_env=False,
+        event_hooks={"request": [auth.check_applied], "response": [_check_response]},
+    )
 
 
 def ws_url(bus_url: str, path: str) -> str:
@@ -144,15 +194,34 @@ def ws_url(bus_url: str, path: str) -> str:
     return urlunparse(parsed._replace(scheme=scheme))
 
 
-def ws_connect(bus_url: str, path: str):
-    """Open a bus WebSocket using the same origin credential as HTTP.
+# websockets DEBUG logging includes the full handshake and its Authorization.
+_ws_logger = logging.Logger("khonliang_bus.websocket", level=logging.CRITICAL + 1)
 
-    Returns the awaitable / async-context-manager from ``websockets``.
-    """
+
+class _EdgeWebSocket(websockets.connect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc  # The credential may only travel to the configured endpoint.
+
+    def __await__(self):
+        status_code = None
+        try:
+            return (yield from super().__await__())
+        except websockets.InvalidStatus as exc:
+            status_code = exc.response.status_code
+            message = f"bus WebSocket handshake rejected (HTTP {status_code})"
+        except websockets.InvalidHandshake:
+            message = "invalid bus WebSocket handshake"
+        raise EdgeAuthError(message, status_code=status_code)
+
+
+def ws_connect(bus_url: str, path: str, *, edge: EdgeConfig | None = None):
+    """Open a WebSocket with the same credential policy as HTTP."""
+    if not path.startswith("/") or path.startswith("//"):
+        raise EdgeAuthError("invalid bus WebSocket path")
     uri = ws_url(bus_url, path)
     sock = uds_path(bus_url)
-    headers = bus_request_headers()
-    options = {"additional_headers": headers} if headers else {}
-    if sock is None:
-        return websockets.connect(uri, **options)
-    return websockets.unix_connect(sock, uri=uri, **options)
+    headers = _edge_headers(_edge_config(edge), EdgeRequest(
+        bus_url, "GET", urlparse(uri).path, "bus",
+    ), url=uri)
+    options = {"unix": True, "path": sock} if sock is not None else {}
+    return _EdgeWebSocket(uri, additional_headers=headers, proxy=None, logger=_ws_logger, **options)
